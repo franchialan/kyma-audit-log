@@ -6,8 +6,14 @@ A CLI and web server to retrieve and browse audit logs from the [SAP Audit Log S
 
 ## What It Does
 
-- **CLI mode** (`get`) — Downloads audit log records as JSON, CSV, or HTML files
-- **Server mode** (`serve`) — Runs a web UI to browse, search, filter, and export logs in real time
+The SAP Audit Log Service keeps the audit trail of a BTP subaccount for 90 days: security events (logins, token issuance), configuration changes (for example, Kubernetes API calls in Kyma clusters), and data access or modification. The only way to read it is the Audit Log Retrieval API, which needs OAuth credentials and returns at most 500 records per page. `auditlog` takes care of that:
+
+- **`auditlog get`** — fetches a time range (asked in the terminal, or passed as flags), follows every page, and saves a single JSON, CSV, or HTML file. Retries when the API rate-limits requests.
+- **`auditlog serve`** — a local web dashboard at http://localhost:8080 to pick a range, search, filter by category, sort, and download CSV or JSON. Runs in the background with `brew services` or `docker compose`.
+
+It is meant for developers and operators who need to find out what happened in a subaccount ("who changed this?", "which service account called that API?"), or who need to hand an export to security or compliance teams.
+
+Safe defaults: credentials stay in a local file (`~/.config/auditlog/servicebinding.json`), the dashboard only accepts connections from your own machine (`127.0.0.1`), and the default range is the last hour, because busy subaccounts produce more than 10,000 records per hour.
 
 ---
 
