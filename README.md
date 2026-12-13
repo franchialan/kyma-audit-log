@@ -492,3 +492,12 @@ auditlog v1.0.4 (commit: ff8d117, built: 2026-12-13T19:13:49Z)
 - Logs are not immediately available after an event occurs — there may be a short delay before they appear.
 - The API rate limit is 4–8 requests per second, depending on your region. For large time ranges, this is handled transparently.
 - The Docker image is ~18 MB (multi-stage build, Alpine-based, non-root user).
+
+
+---
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
+
+This project is derived from the [retrieve-auditlog-data](https://github.com/SAP-samples/kyma-runtime-samples/tree/main/retrieve-auditlog-data) sample in [SAP-samples/kyma-runtime-samples](https://github.com/SAP-samples/kyma-runtime-samples), Copyright 2020 SAP SE or an SAP affiliate company and kyma-runtime-extension-samples. See [NOTICE](NOTICE) for the attribution, the list of changes, and the notice about calls to SAP APIs, which are not covered by the open source license.

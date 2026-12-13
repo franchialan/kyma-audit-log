@@ -19,6 +19,7 @@ RUN apk add --no-cache ca-certificates tzdata
 RUN adduser -D -u 1000 appuser
 
 COPY --from=builder /auditlog /usr/local/bin/auditlog
+COPY LICENSE NOTICE /usr/share/licenses/auditlog/
 
 USER appuser
 WORKDIR /home/appuser
