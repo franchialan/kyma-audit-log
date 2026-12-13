@@ -15,13 +15,7 @@ A CLI and web server to retrieve and browse audit logs from the [SAP Audit Log S
 
 ### 1. Create your service binding file
 
-Copy the example and fill in your credentials:
-
-```bash
-cp servicebinding.example.json servicebinding.json
-```
-
-Edit `servicebinding.json` with your values:
+Create a `servicebinding.json` file anywhere on your machine (e.g. `~/.config/auditlog/servicebinding.json`):
 
 ```json
 {
@@ -34,15 +28,43 @@ Edit `servicebinding.json` with your values:
 
 > You can get these values from your SAP BTP Cockpit → Service Instances → `auditlog-management` → Service Key.
 
+If you cloned this repo, you can copy the example:
+
+```bash
+cp servicebinding.example.json servicebinding.json
+```
+
 ### 2. Choose how to run
 
-#### Option A: Run locally with Go
+#### Option A: Install via Homebrew and run from anywhere
+
+```bash
+brew tap franchialan/tap https://github.com/franchialan/homebrew-tap.git
+brew install franchialan/tap/auditlog
+
+# Point to your binding file (from any directory)
+auditlog get -b ~/.config/auditlog/servicebinding.json
+auditlog serve -b ~/.config/auditlog/servicebinding.json
+
+# Or cd to the directory containing servicebinding.json
+cd ~/.config/auditlog
+auditlog get
+auditlog serve
+```
+
+> **Tip:** Create a shell alias to avoid typing `-b` every time:
+> ```bash
+> echo 'alias auditlog="auditlog -b ~/.config/auditlog/servicebinding.json"' >> ~/.zshrc
+> source ~/.zshrc
+> ```
+
+#### Option B: Run locally with Go (from the repo)
 
 ```bash
 # Install dependencies
 go mod download
 
-# CLI — fetch last 30 days of logs
+# CLI — fetch last 30 days of logs (uses ./servicebinding.json by default)
 go run main.go get
 
 # Web server — open http://localhost:8080
@@ -288,6 +310,19 @@ The web UI at **http://localhost:8080** provides:
 ```bash
 brew tap franchialan/tap https://github.com/franchialan/homebrew-tap.git
 brew install franchialan/tap/auditlog
+```
+
+After installing, the `auditlog` command is available globally. Point it to your binding file:
+
+```bash
+# Using -b flag
+auditlog get -b /path/to/servicebinding.json
+auditlog serve -b /path/to/servicebinding.json
+
+# Or run from the directory containing servicebinding.json
+cd /path/to/dir-with-binding
+auditlog get
+auditlog serve
 ```
 
 ### Option 2: make install
