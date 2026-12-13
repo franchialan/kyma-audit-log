@@ -1,4 +1,4 @@
-module github.com/kyma/kyma-audit-log
+module github.com/franchialan/kyma-audit-log
 
 go 1.26.2
 

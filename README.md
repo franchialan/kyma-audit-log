@@ -283,28 +283,33 @@ The web UI at **http://localhost:8080** provides:
 
 ## Install
 
-### Option 1: make install (recommended)
+### Option 1: Homebrew (recommended for macOS)
 
 ```bash
-git clone https://github.tools.sap/I741874/kyma-audit-log.git
+brew tap franchialan/tap https://github.com/franchialan/homebrew-tap.git
+brew install franchialan/tap/auditlog
+```
+
+### Option 2: make install
+
+```bash
+git clone https://github.com/franchialan/kyma-audit-log.git
 cd kyma-audit-log
 make install
 ```
 
-This builds the binary and copies it to `/usr/local/bin/auditlog`.
-
-### Option 2: go install
+### Option 3: go install
 
 ```bash
-GOFLAGS=-mod=mod go install github.tools.sap/I741874/kyma-audit-log@latest
+go install github.com/franchialan/kyma-audit-log@latest
 ```
 
 ### Uninstall
 
 ```bash
-make uninstall
+brew uninstall auditlog && brew untap franchialan/tap
 # or
-rm /usr/local/bin/auditlog
+make uninstall
 ```
 
 After installation:

@@ -1,7 +1,7 @@
 // Package main is the entry point for the auditlog CLI tool.
 package main
 
-import "github.com/kyma/kyma-audit-log/cmd"
+import "github.com/franchialan/kyma-audit-log/cmd"
 
 // Set via -ldflags at build time.
 var (
