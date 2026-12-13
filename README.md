@@ -106,7 +106,7 @@ auditlog serve -b $BINDING \
 # Install dependencies
 go mod download
 
-# CLI — fetch last 30 days of logs (uses ./servicebinding.json by default)
+# CLI — asks for the date range in a terminal (binding lookup: ./servicebinding.json, then ~/.config/auditlog/)
 go run main.go get
 
 # Web server — open http://localhost:8080
@@ -134,7 +134,7 @@ The container runs the web server and forwards port 8080, so the range, search, 
 
 ### Prerequisites
 
-- [Go 1.21+](https://go.dev/dl/) installed
+- [Go 1.26+](https://go.dev/dl/) installed (only to build from source; Homebrew installs it for you)
 - A `servicebinding.json` file (see above)
 
 ### Interactive time range
@@ -158,7 +158,7 @@ When the flags are given, or when the command does not run in a terminal (script
 ### CLI Examples
 
 ```bash
-# Fetch logs (last 30 days, prints to stdout)
+# Fetch logs to stdout (asks for the date range in a terminal; last 30 days in scripts)
 go run main.go get
 
 # Fetch logs for a specific time range
@@ -218,7 +218,7 @@ Then open **http://localhost:8080** in your browser.
 ### Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) installed
-- A `servicebinding.json` file in the current directory
+- A service binding file. The `docker run` examples below mount `~/.config/auditlog/servicebinding.json`; change the path if yours is elsewhere
 
 ### Docker Compose (recommended)
 
@@ -252,7 +252,7 @@ docker build -t audit-log-viewer .     # plain build (version shows as "dev")
 
 ```bash
 docker run -p 8080:8080 \
-  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   audit-log-viewer
 ```
 
@@ -262,7 +262,7 @@ Open **http://localhost:8080** in your browser.
 
 ```bash
 docker run -p 3000:3000 \
-  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   audit-log-viewer serve --port 3000
 ```
 
@@ -271,7 +271,7 @@ docker run -p 3000:3000 \
 ```bash
 docker run -d --name audit-log-viewer \
   -p 8080:8080 \
-  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   audit-log-viewer
 
 # View logs
@@ -286,31 +286,31 @@ docker stop audit-log-viewer && docker rm audit-log-viewer
 ```bash
 # Fetch logs to stdout
 docker run --rm \
-  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   audit-log-viewer get
 
 # Fetch with time range
 docker run --rm \
-  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   audit-log-viewer get \
   --time-from 2026-11-01T00:00:00 \
   --time-to 2026-11-20T23:59:59
 
 # Export to a local file (mount current dir as /data)
 docker run --rm \
-  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   -v $(pwd):/data \
   audit-log-viewer get -o /data/audit-logs.json
 
 # Export as CSV
 docker run --rm \
-  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   -v $(pwd):/data \
   audit-log-viewer get -o /data/audit-logs.csv
 
 # Export as HTML report
 docker run --rm \
-  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   -v $(pwd):/data \
   audit-log-viewer get \
   --time-from 2026-11-01T00:00:00 \
@@ -329,7 +329,7 @@ Fetch audit log records from the API.
 | Flag | Description | Default |
 |---|---|---|
 | `--time-from` | Start of the time range (UTC, format: `2006-01-02T15:04:05`), within the last 90 days | Asked in a terminal; otherwise service default (30 days back) |
-| `--time-to` | End of the time range (UTC) | Service default (now) |
+| `--time-to` | End of the time range (UTC) | Asked in a terminal; otherwise now |
 | `--output` / `-o` | Export records to a file (.json, .csv, .html) | _(stdout)_ |
 | `--format` / `-f` | Output format: `json`, `csv`, or `html` | Auto-detected from extension |
 
@@ -428,12 +428,6 @@ cd kyma-audit-log
 make install
 ```
 
-### Option 3: go install
-
-```bash
-go install github.com/franchialan/kyma-audit-log@latest
-```
-
 ### Uninstall
 
 ```bash
@@ -486,7 +480,7 @@ The build injects version, commit, and date into the binary:
 
 ```bash
 $ make build && ./bin/auditlog --version
-auditlog v1.0.0 (commit: d243ae7, built: 2026-12-13T17:31:18Z)
+auditlog v1.0.4 (commit: ff8d117, built: 2026-12-13T19:13:49Z)
 ```
 
 ---
