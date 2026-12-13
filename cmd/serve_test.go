@@ -10,7 +10,7 @@ import (
 )
 
 func TestHandleDashboard(t *testing.T) {
-	mux := newServeMux()
+	mux := newServeMux(serverOptions{})
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
 
@@ -33,7 +33,7 @@ func TestHandleDashboard(t *testing.T) {
 }
 
 func TestHandleDashboard_NotFound(t *testing.T) {
-	mux := newServeMux()
+	mux := newServeMux(serverOptions{})
 	req := httptest.NewRequest(http.MethodGet, "/nonexistent", nil)
 	rec := httptest.NewRecorder()
 
@@ -63,7 +63,7 @@ func TestHandleAPILogs(t *testing.T) {
 	clientFactory = func() (*http.Client, error) { return apiServer.Client(), nil }
 	defer func() { clientFactory = origFactory }()
 
-	mux := newServeMux()
+	mux := newServeMux(serverOptions{})
 	req := httptest.NewRequest(http.MethodGet, "/api/logs?time_from=2024-01-01T00:00:00&time_to=2024-01-31T23:59:59", nil)
 	rec := httptest.NewRecorder()
 
@@ -106,7 +106,7 @@ func TestHandleAPIExport_JSON(t *testing.T) {
 	clientFactory = func() (*http.Client, error) { return apiServer.Client(), nil }
 	defer func() { clientFactory = origFactory }()
 
-	mux := newServeMux()
+	mux := newServeMux(serverOptions{})
 	req := httptest.NewRequest(http.MethodGet, "/api/logs/export?format=json", nil)
 	rec := httptest.NewRecorder()
 
@@ -141,7 +141,7 @@ func TestHandleAPIExport_CSV(t *testing.T) {
 	clientFactory = func() (*http.Client, error) { return apiServer.Client(), nil }
 	defer func() { clientFactory = origFactory }()
 
-	mux := newServeMux()
+	mux := newServeMux(serverOptions{})
 	req := httptest.NewRequest(http.MethodGet, "/api/logs/export?format=csv", nil)
 	rec := httptest.NewRecorder()
 

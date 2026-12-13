@@ -83,7 +83,13 @@ auditlog get -b $BINDING \
   -o last-24h.csv
 ```
 
-In `serve` mode the range is chosen in the browser (date pickers and the Last 15 min / 1 hour / 24h / 7 days buttons), so no flags are needed.
+The web UI works in UTC as well. You can pass the same range to `serve` to open the dashboard with it pre-filled and already loaded, then adjust it in the browser:
+
+```bash
+auditlog serve -b $BINDING \
+  --time-from 2026-11-12T00:00:00 \
+  --time-to   2026-11-13T23:59:59
+```
 
 > **Tip:** Create a shell alias to avoid typing `-b` every time:
 > ```bash
@@ -174,6 +180,9 @@ go run main.go serve --port 3000
 
 # Use a different binding file
 go run main.go serve -b /path/to/other-binding.json
+
+# Open the dashboard with a range pre-filled and loaded (UTC)
+go run main.go serve --time-from 2026-11-12T00:00:00 --time-to 2026-11-13T23:59:59
 ```
 
 Then open **http://localhost:8080** in your browser.
@@ -285,6 +294,10 @@ Start the web server.
 | Flag | Description | Default |
 |---|---|---|
 | `--port` / `-p` | Port to listen on | `8080` |
+| `--time-from` | Pre-fill the dashboard start time (UTC, format: `2006-01-02T15:04:05`) | _(empty)_ |
+| `--time-to` | Pre-fill the dashboard end time (UTC) | _(empty)_ |
+
+When `--time-from` or `--time-to` is set, the dashboard opens with that range filled in and loads it automatically. Invalid timestamps, or a start after the end, stop the server with an error.
 
 ### Global Flags
 
@@ -299,7 +312,8 @@ Start the web server.
 The web UI at **http://localhost:8080** provides:
 
 - ⏱ **Quick time ranges** — Buttons for Last 15 min, 1 hour, 24 hours, 7 days
-- 📅 **Custom range** — Date/time pickers with second precision
+- 📅 **Custom range** — Date/time pickers with second precision, in **UTC** (same as the CLI and the record timestamps)
+- 🚀 **Pre-filled range** — Start with `auditlog serve --time-from ... --time-to ...` to open with that range loaded
 - 🔍 **Full-text search** — Filters across all fields in real time
 - 🏷️ **Category filter** — Dropdown auto-populated from results
 - ⇅ **Sortable columns** — Click any column header

@@ -16,8 +16,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// serverOptions configures the dashboard served by "auditlog serve".
+type serverOptions struct {
+	// TimeFrom and TimeTo pre-fill the dashboard range (UTC, 2006-01-02T15:04:05).
+	TimeFrom string
+	TimeTo   string
+}
+
+// timeLayout is the UTC timestamp format accepted by the Audit Log API.
+const timeLayout = "2006-01-02T15:04:05"
+
 func newServeCmd() *cobra.Command {
 	var port int
+	var opts serverOptions
 
 	cmd := &cobra.Command{
 		Use:   "serve",
@@ -26,22 +37,51 @@ func newServeCmd() *cobra.Command {
 filter, and export audit log records from the SAP Audit Log Service.
 
 The server fetches logs on demand via the /api/logs endpoint and renders
-an interactive dashboard at the root URL.
+an interactive dashboard at the root URL. All times are in UTC.
+
+Use --time-from and --time-to to open the dashboard with that range
+pre-filled and loaded. The range can still be changed in the browser.
 
 Example:
   auditlog serve
-  auditlog serve --port 8080`,
+  auditlog serve --port 8080
+  auditlog serve --time-from 2026-11-12T00:00:00 --time-to 2026-11-13T23:59:59`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runServer(port)
+			if err := validateTimeRange(opts.TimeFrom, opts.TimeTo); err != nil {
+				return err
+			}
+			return runServer(port, opts)
 		},
 	}
 
 	cmd.Flags().IntVarP(&port, "port", "p", 8080, "Port to listen on")
+	cmd.Flags().StringVar(&opts.TimeFrom, "time-from", "", "Pre-fill the dashboard start time in UTC (format: 2006-01-02T15:04:05)")
+	cmd.Flags().StringVar(&opts.TimeTo, "time-to", "", "Pre-fill the dashboard end time in UTC (format: 2006-01-02T15:04:05)")
 	return cmd
 }
 
-func runServer(port int) error {
-	mux := newServeMux()
+// validateTimeRange checks that the optional UTC bounds are well-formed and ordered.
+func validateTimeRange(from, to string) error {
+	var fromT, toT time.Time
+	var err error
+	if from != "" {
+		if fromT, err = time.Parse(timeLayout, from); err != nil {
+			return fmt.Errorf("invalid --time-from %q: expected UTC format %s", from, timeLayout)
+		}
+	}
+	if to != "" {
+		if toT, err = time.Parse(timeLayout, to); err != nil {
+			return fmt.Errorf("invalid --time-to %q: expected UTC format %s", to, timeLayout)
+		}
+	}
+	if from != "" && to != "" && fromT.After(toT) {
+		return fmt.Errorf("--time-from (%s) must not be after --time-to (%s)", from, to)
+	}
+	return nil
+}
+
+func runServer(port int, opts serverOptions) error {
+	mux := newServeMux(opts)
 
 	addr := fmt.Sprintf(":%d", port)
 	srv := &http.Server{
@@ -63,34 +103,35 @@ func runServer(port int) error {
 	}()
 
 	log.Printf("Audit Log Viewer running at http://localhost%s\n", addr)
+	if opts.TimeFrom != "" || opts.TimeTo != "" {
+		log.Printf("Dashboard range (UTC): from=%q to=%q\n", opts.TimeFrom, opts.TimeTo)
+	}
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		return fmt.Errorf("server error: %w", err)
 	}
 	return nil
 }
 
-func newServeMux() *http.ServeMux {
+var dashboardTmpl = template.Must(template.New("dashboard").Parse(dashboardTemplate))
+
+func newServeMux(opts serverOptions) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", handleDashboard)
+	mux.HandleFunc("/", dashboardHandler(opts))
 	mux.HandleFunc("/api/logs", handleAPILogs)
 	mux.HandleFunc("/api/logs/export", handleAPIExport)
 	return mux
 }
 
-// handleDashboard serves the interactive web UI.
-func handleDashboard(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		http.NotFound(w, r)
-		return
+// dashboardHandler serves the interactive web UI, pre-filled with opts' range.
+func dashboardHandler(opts serverOptions) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		dashboardTmpl.Execute(w, opts)
 	}
-
-	tmpl, err := template.New("dashboard").Parse(dashboardTemplate)
-	if err != nil {
-		http.Error(w, "template error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	tmpl.Execute(w, nil)
 }
 
 // clientFactory creates the HTTP client used to call the audit log API.
@@ -254,9 +295,9 @@ const dashboardTemplate = `<!DOCTYPE html>
 </div>
 
 <div class="controls">
-  <label>From:</label>
+  <label>From (UTC):</label>
   <input type="datetime-local" id="timeFrom" step="1">
-  <label>To:</label>
+  <label>To (UTC):</label>
   <input type="datetime-local" id="timeTo" step="1">
   <button class="btn-primary" id="fetchBtn" onclick="fetchLogs()">Fetch Logs</button>
   <button class="btn-secondary" onclick="fetchLast15Min()">Last 15 min</button>
@@ -294,20 +335,14 @@ const dashboardTemplate = `<!DOCTYPE html>
 let allRecords = [];
 let sortCol = -1, sortAsc = true;
 
-function utcToLocal(utc) {
-  if (!utc) return '';
-  return utc.replace('T', 'T').slice(0, 19);
-}
+// Range passed via "auditlog serve --time-from/--time-to" (UTC, may be empty).
+const initialRange = { from: {{.TimeFrom}}, to: {{.TimeTo}} };
 
-function localToUTC(local) {
-  if (!local) return '';
-  const d = new Date(local);
-  return d.getUTCFullYear() + '-' +
-    String(d.getUTCMonth()+1).padStart(2,'0') + '-' +
-    String(d.getUTCDate()).padStart(2,'0') + 'T' +
-    String(d.getUTCHours()).padStart(2,'0') + ':' +
-    String(d.getUTCMinutes()).padStart(2,'0') + ':' +
-    String(d.getUTCSeconds()).padStart(2,'0');
+// The From/To inputs hold UTC values, matching the CLI and the API.
+// datetime-local drops the seconds when they are :00, so add them back.
+function normalizeUTC(value) {
+  if (!value) return '';
+  return value.length === 16 ? value + ':00' : value.slice(0, 19);
 }
 
 function setTimeRange(minutes) {
@@ -327,12 +362,12 @@ async function fetchLogs() {
   btn.disabled = true;
   btn.textContent = 'Fetching...';
 
-  const timeFrom = document.getElementById('timeFrom').value;
-  const timeTo = document.getElementById('timeTo').value;
+  const timeFrom = normalizeUTC(document.getElementById('timeFrom').value);
+  const timeTo = normalizeUTC(document.getElementById('timeTo').value);
 
   let url = '/api/logs?';
-  if (timeFrom) url += 'time_from=' + encodeURIComponent(localToUTC(timeFrom)) + '&';
-  if (timeTo) url += 'time_to=' + encodeURIComponent(localToUTC(timeTo)) + '&';
+  if (timeFrom) url += 'time_from=' + encodeURIComponent(timeFrom) + '&';
+  if (timeTo) url += 'time_to=' + encodeURIComponent(timeTo) + '&';
 
   document.getElementById('tableArea').innerHTML = '<div class="loading"><span class="spinner"></span>Fetching audit logs...</div>';
 
@@ -480,17 +515,21 @@ function sortTableBy(col) {
 }
 
 function exportData(format) {
-  const timeFrom = document.getElementById('timeFrom').value;
-  const timeTo = document.getElementById('timeTo').value;
+  const timeFrom = normalizeUTC(document.getElementById('timeFrom').value);
+  const timeTo = normalizeUTC(document.getElementById('timeTo').value);
   let url = '/api/logs/export?format=' + format;
-  if (timeFrom) url += '&time_from=' + encodeURIComponent(localToUTC(timeFrom));
-  if (timeTo) url += '&time_to=' + encodeURIComponent(localToUTC(timeTo));
+  if (timeFrom) url += '&time_from=' + encodeURIComponent(timeFrom);
+  if (timeTo) url += '&time_to=' + encodeURIComponent(timeTo);
   window.location.href = url;
 }
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') document.getElementById('modalOverlay').classList.remove('active');
 });
+
+if (initialRange.from) document.getElementById('timeFrom').value = initialRange.from;
+if (initialRange.to) document.getElementById('timeTo').value = initialRange.to;
+if (initialRange.from || initialRange.to) fetchLogs();
 </script>
 </body>
 </html>`
