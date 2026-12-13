@@ -1,0 +1,5 @@
+servicebinding.json
+*.csv
+*.html
+logs.json
+audit-logs*.json

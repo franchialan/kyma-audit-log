@@ -1,1 +1,289 @@
-# kyma-audit-log
+# SAP BTP Audit Log Tool
+
+A CLI and web server to retrieve and browse audit logs from the [SAP Audit Log Service](https://help.sap.com/docs/btp/sap-business-technology-platform/audit-log-retrieval-api-usage-for-subaccounts-in-cloud-foundry-environment) on SAP Business Technology Platform (BTP).
+
+> **Based on** the [retrieve-auditlog-data](https://github.com/SAP-samples/kyma-runtime-samples/tree/main/retrieve-auditlog-data) sample from [SAP-samples/kyma-runtime-samples](https://github.com/SAP-samples/kyma-runtime-samples).
+
+## What It Does
+
+- **CLI mode** (`get`) — Downloads audit log records as JSON, CSV, or HTML files
+- **Server mode** (`serve`) — Runs a web UI to browse, search, filter, and export logs in real time
+
+---
+
+## Quick Start
+
+### 1. Create your service binding file
+
+Copy the example and fill in your credentials:
+
+```bash
+cp servicebinding.example.json servicebinding.json
+```
+
+Edit `servicebinding.json` with your values:
+
+```json
+{
+  "url": "https://<your-auditlog-service>.cfapps.<region>.hana.ondemand.com",
+  "tokenUrl": "https://<your-subdomain>.authentication.<region>.hana.ondemand.com",
+  "clientId": "<your-client-id>",
+  "clientSecret": "<your-client-secret>"
+}
+```
+
+> You can get these values from your SAP BTP Cockpit → Service Instances → `auditlog-management` → Service Key.
+
+### 2. Choose how to run
+
+#### Option A: Run locally with Go
+
+```bash
+# Install dependencies
+go mod download
+
+# CLI — fetch last 30 days of logs
+go run main.go get
+
+# Web server — open http://localhost:8080
+go run main.go serve
+```
+
+#### Option B: Run with Docker
+
+```bash
+# Build the image (only once)
+docker build -t audit-log-viewer .
+
+# Web server — open http://localhost:8080
+docker run -p 8080:8080 \
+  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  audit-log-viewer
+```
+
+---
+
+## Running Locally (Go)
+
+### Prerequisites
+
+- [Go 1.21+](https://go.dev/dl/) installed
+- A `servicebinding.json` file (see above)
+
+### CLI Examples
+
+```bash
+# Fetch logs (last 30 days, prints to stdout)
+go run main.go get
+
+# Fetch logs for a specific time range
+go run main.go get \
+  --time-from 2026-11-01T00:00:00 \
+  --time-to 2026-11-20T23:59:59
+
+# Fetch last 15 minutes
+go run main.go get \
+  --time-from $(date -u -v-15M '+%Y-%m-%dT%H:%M:%S') \
+  --time-to   $(date -u '+%Y-%m-%dT%H:%M:%S')
+
+# Export to JSON file
+go run main.go get -o audit-logs.json
+
+# Export to CSV (open in Excel / Google Sheets)
+go run main.go get -o audit-logs.csv
+
+# Export to HTML (interactive report)
+go run main.go get -o report.html
+
+# Export with time range + format
+go run main.go get \
+  --time-from 2026-11-01T00:00:00 \
+  --time-to 2026-11-20T23:59:59 \
+  -o report.html
+
+# Use a different binding file
+go run main.go get -b /path/to/other-binding.json
+
+# Redirect stdout to file
+go run main.go get > logs.json
+```
+
+### Web Server
+
+```bash
+# Start on default port (8080)
+go run main.go serve
+
+# Start on custom port
+go run main.go serve --port 3000
+
+# Use a different binding file
+go run main.go serve -b /path/to/other-binding.json
+```
+
+Then open **http://localhost:8080** in your browser.
+
+---
+
+## Running with Docker
+
+### Prerequisites
+
+- [Docker](https://docs.docker.com/get-docker/) installed
+- A `servicebinding.json` file in the current directory
+
+### Build
+
+```bash
+docker build -t audit-log-viewer .
+```
+
+### Web Server (default)
+
+```bash
+docker run -p 8080:8080 \
+  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  audit-log-viewer
+```
+
+Open **http://localhost:8080** in your browser.
+
+#### Custom port
+
+```bash
+docker run -p 3000:3000 \
+  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  audit-log-viewer serve --port 3000
+```
+
+#### Run in background
+
+```bash
+docker run -d --name audit-log-viewer \
+  -p 8080:8080 \
+  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  audit-log-viewer
+
+# View logs
+docker logs audit-log-viewer
+
+# Stop
+docker stop audit-log-viewer && docker rm audit-log-viewer
+```
+
+### CLI via Docker
+
+```bash
+# Fetch logs to stdout
+docker run --rm \
+  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  audit-log-viewer get
+
+# Fetch with time range
+docker run --rm \
+  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  audit-log-viewer get \
+  --time-from 2026-11-01T00:00:00 \
+  --time-to 2026-11-20T23:59:59
+
+# Export to a local file (mount current dir as /data)
+docker run --rm \
+  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  -v $(pwd):/data \
+  audit-log-viewer get -o /data/audit-logs.json
+
+# Export as CSV
+docker run --rm \
+  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  -v $(pwd):/data \
+  audit-log-viewer get -o /data/audit-logs.csv
+
+# Export as HTML report
+docker run --rm \
+  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
+  -v $(pwd):/data \
+  audit-log-viewer get \
+  --time-from 2026-11-01T00:00:00 \
+  --time-to 2026-11-20T23:59:59 \
+  -o /data/report.html
+```
+
+---
+
+## Commands & Flags
+
+### `auditlog get`
+
+Fetch audit log records from the API.
+
+| Flag | Description | Default |
+|---|---|---|
+| `--time-from` | Start of the time range (UTC, format: `2006-01-02T15:04:05`) | Service default (30 days back) |
+| `--time-to` | End of the time range (UTC) | Service default (now) |
+| `--output` / `-o` | Export records to a file (.json, .csv, .html) | _(stdout)_ |
+| `--format` / `-f` | Output format: `json`, `csv`, or `html` | Auto-detected from extension |
+
+### `auditlog serve`
+
+Start the web server.
+
+| Flag | Description | Default |
+|---|---|---|
+| `--port` / `-p` | Port to listen on | `8080` |
+
+### Global Flags
+
+| Flag | Description | Default |
+|---|---|---|
+| `--bindingFile` / `-b` | Path to the service binding JSON file | `./servicebinding.json` |
+
+---
+
+## Web Dashboard
+
+The web UI at **http://localhost:8080** provides:
+
+- ⏱ **Quick time ranges** — Buttons for Last 15 min, 1 hour, 24 hours, 7 days
+- 📅 **Custom range** — Date/time pickers with second precision
+- 🔍 **Full-text search** — Filters across all fields in real time
+- 🏷️ **Category filter** — Dropdown auto-populated from results
+- ⇅ **Sortable columns** — Click any column header
+- 📋 **Message detail** — Click to expand full JSON in a modal
+- ⬇ **Export** — Download as JSON or CSV directly from the browser
+
+### API Endpoints
+
+| Endpoint | Description |
+|---|---|
+| `GET /` | Web dashboard |
+| `GET /api/logs?time_from=...&time_to=...` | Returns logs as JSON |
+| `GET /api/logs/export?format=json&time_from=...&time_to=...` | Download as JSON file |
+| `GET /api/logs/export?format=csv&time_from=...&time_to=...` | Download as CSV file |
+
+---
+
+## Output Formats
+
+| Format | Extension | Description |
+|--------|-----------|-------------|
+| **JSON** | `.json` | Pretty-printed JSON array — default format |
+| **CSV** | `.csv` | Comma-separated values — opens in Excel, Google Sheets, etc. |
+| **HTML** | `.html` | Interactive report — sortable columns, search, category filter, click-to-expand messages |
+
+### Audit Log Categories
+
+| Category | Description |
+|---|---|
+| `audit.security-events` | Login attempts, token issuance |
+| `audit.configuration` | Configuration changes |
+| `audit.data-access` | Data read operations |
+| `audit.data-modification` | Data write or delete operations |
+
+---
+
+## Notes
+
+- The service returns up to 500 records per page. The tool follows pagination automatically so you always get the full result.
+- Logs are not immediately available after an event occurs — there may be a short delay before they appear.
+- The API rate limit is 4–8 requests per second, depending on your region. For large time ranges, this is handled transparently.
+- The Docker image is ~18 MB (multi-stage build, Alpine-based, non-root user).

@@ -1,0 +1,496 @@
+package cmd
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+)
+
+func newServeCmd() *cobra.Command {
+	var port int
+
+	cmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Start a web server to browse audit logs",
+		Long: `Start a local HTTP server that provides a web UI to browse, search,
+filter, and export audit log records from the SAP Audit Log Service.
+
+The server fetches logs on demand via the /api/logs endpoint and renders
+an interactive dashboard at the root URL.
+
+Example:
+  auditlog serve
+  auditlog serve --port 8080`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runServer(port)
+		},
+	}
+
+	cmd.Flags().IntVarP(&port, "port", "p", 8080, "Port to listen on")
+	return cmd
+}
+
+func runServer(port int) error {
+	mux := newServeMux()
+
+	addr := fmt.Sprintf(":%d", port)
+	srv := &http.Server{
+		Addr:         addr,
+		Handler:      mux,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 5 * time.Minute,
+		IdleTimeout:  60 * time.Second,
+	}
+
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		<-sigCh
+		log.Println("Shutting down server...")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx)
+	}()
+
+	log.Printf("Audit Log Viewer running at http://localhost%s\n", addr)
+	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+		return fmt.Errorf("server error: %w", err)
+	}
+	return nil
+}
+
+func newServeMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", handleDashboard)
+	mux.HandleFunc("/api/logs", handleAPILogs)
+	mux.HandleFunc("/api/logs/export", handleAPIExport)
+	return mux
+}
+
+// handleDashboard serves the interactive web UI.
+func handleDashboard(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+
+	tmpl, err := template.New("dashboard").Parse(dashboardTemplate)
+	if err != nil {
+		http.Error(w, "template error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	tmpl.Execute(w, nil)
+}
+
+// clientFactory creates the HTTP client used to call the audit log API.
+// Defaults to newClient(); overridden in tests.
+var clientFactory = func() (*http.Client, error) {
+	return newClient()
+}
+
+// handleAPILogs returns audit log records as JSON.
+// Query params: time_from, time_to (optional).
+func handleAPILogs(w http.ResponseWriter, r *http.Request) {
+	timeFrom := r.URL.Query().Get("time_from")
+	timeTo := r.URL.Query().Get("time_to")
+
+	client, err := clientFactory()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to create OAuth2 client: "+err.Error())
+		return
+	}
+
+	records, err := fetchAll(client, timeFrom, timeTo)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "failed to fetch audit logs: "+err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(records)
+}
+
+// handleAPIExport returns audit log records in the requested format.
+// Query params: time_from, time_to, format (json|csv).
+func handleAPIExport(w http.ResponseWriter, r *http.Request) {
+	timeFrom := r.URL.Query().Get("time_from")
+	timeTo := r.URL.Query().Get("time_to")
+	format := strings.ToLower(r.URL.Query().Get("format"))
+	if format == "" {
+		format = "json"
+	}
+
+	client, err := clientFactory()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to create OAuth2 client: "+err.Error())
+		return
+	}
+
+	records, err := fetchAll(client, timeFrom, timeTo)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "failed to fetch audit logs: "+err.Error())
+		return
+	}
+
+	switch format {
+	case "csv":
+		w.Header().Set("Content-Type", "text/csv")
+		w.Header().Set("Content-Disposition", "attachment; filename=audit-logs.csv")
+		writeCSV(w, records)
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Disposition", "attachment; filename=audit-logs.json")
+		data, _ := json.MarshalIndent(records, "", "\t")
+		w.Write(data)
+	}
+}
+
+func writeJSONError(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func writeCSV(w http.ResponseWriter, records []json.RawMessage) {
+	var parsed []auditRecord
+	for _, raw := range records {
+		var rec auditRecord
+		json.Unmarshal(raw, &rec)
+		parsed = append(parsed, rec)
+	}
+
+	fmt.Fprintln(w, "message_uuid,time,tenant,org_id,space_id,app_or_service_id,als_service_id,user,category,format_version,message")
+	for _, r := range parsed {
+		fmt.Fprintf(w, "%s,%s,%s,%s,%s,%s,%s,%q,%s,%s,%q\n",
+			r.MessageUUID, r.Time, r.Tenant, r.OrgID, r.SpaceID,
+			r.AppOrServiceID, r.AlsServiceID, r.User, r.Category,
+			r.FormatVersion, r.Message)
+	}
+}
+
+const dashboardTemplate = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SAP BTP Audit Log Viewer</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f6fa; color: #2d3436; }
+
+  .header { background: linear-gradient(135deg, #0a1628 0%, #1a365d 100%); color: white; padding: 20px 32px; display: flex; align-items: center; justify-content: space-between; }
+  .header h1 { font-size: 20px; font-weight: 600; }
+  .header .status { font-size: 12px; opacity: 0.6; }
+
+  .controls { background: white; padding: 16px 32px; border-bottom: 1px solid #e2e8f0; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .controls label { font-size: 13px; font-weight: 500; color: #4a5568; }
+  .controls input, .controls select, .controls button { padding: 8px 12px; border: 1px solid #cbd5e0; border-radius: 6px; font-size: 13px; outline: none; }
+  .controls input:focus, .controls select:focus { border-color: #3182ce; box-shadow: 0 0 0 2px rgba(49,130,206,0.15); }
+  .btn-primary { background: #3182ce; color: white; border: none; cursor: pointer; font-weight: 500; padding: 8px 20px; }
+  .btn-primary:hover { background: #2c5282; }
+  .btn-primary:disabled { background: #a0aec0; cursor: not-allowed; }
+  .btn-secondary { background: white; color: #4a5568; cursor: pointer; }
+  .btn-secondary:hover { background: #edf2f7; }
+
+  .toolbar { display: flex; gap: 12px; align-items: center; padding: 12px 32px; background: #edf2f7; border-bottom: 1px solid #e2e8f0; flex-wrap: wrap; }
+  .toolbar input[type="text"] { min-width: 280px; padding: 8px 12px; border: 1px solid #cbd5e0; border-radius: 6px; font-size: 13px; outline: none; }
+  .toolbar input:focus { border-color: #3182ce; box-shadow: 0 0 0 2px rgba(49,130,206,0.15); }
+  .toolbar select { padding: 8px 12px; border: 1px solid #cbd5e0; border-radius: 6px; font-size: 13px; outline: none; }
+  .stats { font-size: 13px; color: #718096; margin-left: auto; }
+
+  .container { padding: 0 32px 32px; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.08); font-size: 13px; margin-top: 16px; }
+  thead { background: #edf2f7; }
+  th { padding: 10px 14px; text-align: left; font-weight: 600; color: #4a5568; white-space: nowrap; cursor: pointer; user-select: none; }
+  th:hover { background: #e2e8f0; }
+  th .sort-icon { margin-left: 4px; opacity: 0.4; }
+  th.sorted-asc .sort-icon, th.sorted-desc .sort-icon { opacity: 1; }
+  td { padding: 10px 14px; border-top: 1px solid #edf2f7; vertical-align: top; }
+  tr:hover td { background: #f7fafc; }
+  tr.hidden { display: none; }
+
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 500; }
+  .badge-security { background: #fed7d7; color: #c53030; }
+  .badge-configuration { background: #fefcbf; color: #975a16; }
+  .badge-data-access { background: #c6f6d5; color: #276749; }
+  .badge-data-modification { background: #bee3f8; color: #2a4365; }
+  .badge-default { background: #e2e8f0; color: #4a5568; }
+
+  .msg-cell { max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; color: #3182ce; }
+  .msg-cell:hover { text-decoration: underline; }
+  .user-cell { max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .loading { text-align: center; padding: 60px 32px; color: #718096; font-size: 15px; }
+  .loading .spinner { display: inline-block; width: 20px; height: 20px; border: 3px solid #cbd5e0; border-top-color: #3182ce; border-radius: 50%; animation: spin 0.8s linear infinite; margin-right: 8px; vertical-align: middle; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .empty { text-align: center; padding: 60px 32px; color: #a0aec0; font-size: 15px; }
+
+  .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 1000; justify-content: center; align-items: center; }
+  .modal-overlay.active { display: flex; }
+  .modal { background: white; border-radius: 8px; max-width: 80vw; max-height: 80vh; overflow: auto; padding: 24px; min-width: 400px; }
+  .modal pre { font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+  .modal .close-btn { float: right; cursor: pointer; font-size: 18px; color: #718096; border: none; background: none; padding: 4px 8px; }
+  .modal .close-btn:hover { color: #2d3436; }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <div>
+    <h1>🔍 SAP BTP Audit Log Viewer</h1>
+  </div>
+  <div class="status" id="serverStatus">Connected</div>
+</div>
+
+<div class="controls">
+  <label>From:</label>
+  <input type="datetime-local" id="timeFrom" step="1">
+  <label>To:</label>
+  <input type="datetime-local" id="timeTo" step="1">
+  <button class="btn-primary" id="fetchBtn" onclick="fetchLogs()">Fetch Logs</button>
+  <button class="btn-secondary" onclick="fetchLast15Min()">Last 15 min</button>
+  <button class="btn-secondary" onclick="fetchLastHour()">Last hour</button>
+  <button class="btn-secondary" onclick="fetchLast24h()">Last 24h</button>
+  <button class="btn-secondary" onclick="fetchLast7d()">Last 7 days</button>
+  <div style="margin-left:auto; display:flex; gap:8px;">
+    <button class="btn-secondary" onclick="exportData('json')">⬇ JSON</button>
+    <button class="btn-secondary" onclick="exportData('csv')">⬇ CSV</button>
+  </div>
+</div>
+
+<div class="toolbar" id="toolbar" style="display:none">
+  <input type="text" id="search" placeholder="Search across all fields..." oninput="filterTable()">
+  <select id="categoryFilter" onchange="filterTable()">
+    <option value="">All categories</option>
+  </select>
+  <div class="stats" id="stats"></div>
+</div>
+
+<div class="container">
+  <div id="tableArea">
+    <div class="empty">Click <strong>Fetch Logs</strong> or select a quick time range to load audit logs.</div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="modalOverlay" onclick="if(event.target===this) this.classList.remove('active')">
+  <div class="modal">
+    <button class="close-btn" onclick="document.getElementById('modalOverlay').classList.remove('active')">✕</button>
+    <pre id="modalContent"></pre>
+  </div>
+</div>
+
+<script>
+let allRecords = [];
+let sortCol = -1, sortAsc = true;
+
+function utcToLocal(utc) {
+  if (!utc) return '';
+  return utc.replace('T', 'T').slice(0, 19);
+}
+
+function localToUTC(local) {
+  if (!local) return '';
+  const d = new Date(local);
+  return d.getUTCFullYear() + '-' +
+    String(d.getUTCMonth()+1).padStart(2,'0') + '-' +
+    String(d.getUTCDate()).padStart(2,'0') + 'T' +
+    String(d.getUTCHours()).padStart(2,'0') + ':' +
+    String(d.getUTCMinutes()).padStart(2,'0') + ':' +
+    String(d.getUTCSeconds()).padStart(2,'0');
+}
+
+function setTimeRange(minutes) {
+  const now = new Date();
+  const from = new Date(now.getTime() - minutes * 60000);
+  document.getElementById('timeFrom').value = from.toISOString().slice(0,19);
+  document.getElementById('timeTo').value = now.toISOString().slice(0,19);
+}
+
+function fetchLast15Min() { setTimeRange(15); fetchLogs(); }
+function fetchLastHour()  { setTimeRange(60); fetchLogs(); }
+function fetchLast24h()   { setTimeRange(1440); fetchLogs(); }
+function fetchLast7d()    { setTimeRange(10080); fetchLogs(); }
+
+async function fetchLogs() {
+  const btn = document.getElementById('fetchBtn');
+  btn.disabled = true;
+  btn.textContent = 'Fetching...';
+
+  const timeFrom = document.getElementById('timeFrom').value;
+  const timeTo = document.getElementById('timeTo').value;
+
+  let url = '/api/logs?';
+  if (timeFrom) url += 'time_from=' + encodeURIComponent(localToUTC(timeFrom)) + '&';
+  if (timeTo) url += 'time_to=' + encodeURIComponent(localToUTC(timeTo)) + '&';
+
+  document.getElementById('tableArea').innerHTML = '<div class="loading"><span class="spinner"></span>Fetching audit logs...</div>';
+
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      const err = await resp.json();
+      throw new Error(err.error || 'Request failed');
+    }
+    allRecords = await resp.json();
+    if (!allRecords) allRecords = [];
+    renderTable();
+  } catch (e) {
+    document.getElementById('tableArea').innerHTML = '<div class="empty" style="color:#c53030">Error: ' + e.message + '</div>';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Fetch Logs';
+  }
+}
+
+function categoryClass(cat) {
+  if (cat.includes('security')) return 'badge-security';
+  if (cat.includes('configuration')) return 'badge-configuration';
+  if (cat.includes('data-access')) return 'badge-data-access';
+  if (cat.includes('data-modification')) return 'badge-data-modification';
+  return 'badge-default';
+}
+
+function extractUsername(user) {
+  try {
+    const obj = JSON.parse(user);
+    if (obj.username) return obj.username;
+  } catch(e) {}
+  return user.length > 60 ? user.slice(0,57) + '...' : user;
+}
+
+function renderTable() {
+  if (allRecords.length === 0) {
+    document.getElementById('tableArea').innerHTML = '<div class="empty">No records found for the selected time range.</div>';
+    document.getElementById('toolbar').style.display = 'none';
+    return;
+  }
+
+  // Populate category filter
+  const cats = [...new Set(allRecords.map(r => r.category))].sort();
+  const catFilter = document.getElementById('categoryFilter');
+  catFilter.innerHTML = '<option value="">All categories</option>';
+  cats.forEach(c => {
+    const opt = document.createElement('option');
+    opt.value = c; opt.textContent = c;
+    catFilter.appendChild(opt);
+  });
+
+  document.getElementById('toolbar').style.display = 'flex';
+  document.getElementById('stats').textContent = 'Showing ' + allRecords.length + ' of ' + allRecords.length + ' records';
+
+  let html = '<table id="logTable"><thead><tr>';
+  const cols = ['Time', 'Category', 'User', 'Tenant', 'Message UUID', 'Message'];
+  cols.forEach((c, i) => {
+    html += '<th onclick="sortTableBy(' + i + ')">' + c + ' <span class="sort-icon">⇅</span></th>';
+  });
+  html += '</tr></thead><tbody>';
+
+  allRecords.forEach((r, idx) => {
+    html += '<tr data-idx="' + idx + '">';
+    html += '<td style="white-space:nowrap">' + esc(r.time) + '</td>';
+    html += '<td><span class="badge ' + categoryClass(r.category) + '">' + esc(r.category) + '</span></td>';
+    html += '<td class="user-cell" title="' + escAttr(r.user) + '">' + esc(extractUsername(r.user)) + '</td>';
+    html += '<td>' + esc(r.tenant) + '</td>';
+    html += '<td style="font-family:monospace;font-size:11px">' + esc(r.message_uuid) + '</td>';
+    html += '<td class="msg-cell" onclick="showMsg(' + idx + ')" title="Click to expand">📋 View details</td>';
+    html += '</tr>';
+  });
+
+  html += '</tbody></table>';
+  document.getElementById('tableArea').innerHTML = html;
+}
+
+function esc(s) {
+  if (!s) return '';
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+function escAttr(s) {
+  if (!s) return '';
+  return s.replace(/"/g, '&quot;').replace(/</g, '&lt;');
+}
+
+function showMsg(idx) {
+  const r = allRecords[idx];
+  let text;
+  try {
+    const obj = JSON.parse(r.message);
+    text = JSON.stringify(obj, null, 2);
+  } catch(e) {
+    text = r.message;
+  }
+  document.getElementById('modalContent').textContent = text;
+  document.getElementById('modalOverlay').classList.add('active');
+}
+
+function filterTable() {
+  const search = document.getElementById('search').value.toLowerCase();
+  const category = document.getElementById('categoryFilter').value;
+  const rows = document.querySelectorAll('#logTable tbody tr');
+  let visible = 0;
+
+  rows.forEach(row => {
+    const idx = parseInt(row.dataset.idx);
+    const r = allRecords[idx];
+    const text = JSON.stringify(r).toLowerCase();
+    const matchSearch = !search || text.includes(search);
+    const matchCategory = !category || r.category === category;
+    const show = matchSearch && matchCategory;
+    row.classList.toggle('hidden', !show);
+    if (show) visible++;
+  });
+
+  document.getElementById('stats').textContent = 'Showing ' + visible + ' of ' + allRecords.length + ' records';
+}
+
+function sortTableBy(col) {
+  const table = document.getElementById('logTable');
+  if (!table) return;
+  const tbody = table.querySelector('tbody');
+  const rows = Array.from(tbody.querySelectorAll('tr'));
+  const ths = table.querySelectorAll('th');
+
+  if (sortCol === col) { sortAsc = !sortAsc; } else { sortCol = col; sortAsc = true; }
+
+  ths.forEach((th, i) => {
+    th.classList.remove('sorted-asc', 'sorted-desc');
+    if (i === col) th.classList.add(sortAsc ? 'sorted-asc' : 'sorted-desc');
+  });
+
+  rows.sort((a, b) => {
+    const va = a.cells[col].textContent.trim();
+    const vb = b.cells[col].textContent.trim();
+    return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+  });
+
+  rows.forEach(row => tbody.appendChild(row));
+}
+
+function exportData(format) {
+  const timeFrom = document.getElementById('timeFrom').value;
+  const timeTo = document.getElementById('timeTo').value;
+  let url = '/api/logs/export?format=' + format;
+  if (timeFrom) url += '&time_from=' + encodeURIComponent(localToUTC(timeFrom));
+  if (timeTo) url += '&time_to=' + encodeURIComponent(localToUTC(timeTo));
+  window.location.href = url;
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') document.getElementById('modalOverlay').classList.remove('active');
+});
+</script>
+</body>
+</html>`
