@@ -113,14 +113,17 @@ go run main.go serve
 #### Option B: Run with Docker
 
 ```bash
-# Build the image (only once)
-docker build -t audit-log-viewer .
+# Build and start the web UI — open http://localhost:8080
+make compose-up
 
-# Web server — open http://localhost:8080
-docker run -p 8080:8080 \
-  -v $(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
-  audit-log-viewer
+# Binding file somewhere else? Point to it (use $HOME, not ~):
+AUDITLOG_BINDING=$HOME/.config/auditlog/servicebinding.json make compose-up
+
+# Stop
+make compose-down
 ```
+
+The container runs the web server and forwards port 8080, so the range, search, and category filters are all done in the browser. See [Running with Docker](#running-with-docker) for plain `docker run` and CLI usage.
 
 ---
 
@@ -214,10 +217,32 @@ Then open **http://localhost:8080** in your browser.
 - [Docker](https://docs.docker.com/get-docker/) installed
 - A `servicebinding.json` file in the current directory
 
+### Docker Compose (recommended)
+
+`docker-compose.yml` builds the image, forwards the port, and mounts the binding file read-only:
+
+```bash
+make compose-up      # build (with version info) and start in the background
+make compose-logs    # follow the logs
+make compose-down    # stop and remove
+```
+
+| Variable | Description | Default |
+|---|---|---|
+| `AUDITLOG_BINDING` | Path to the service binding file (use `$HOME`, not `~`) | `./servicebinding.json` |
+| `AUDITLOG_PORT` | Port on your machine | `8080` |
+
+```bash
+AUDITLOG_BINDING=$HOME/.config/auditlog/servicebinding.json AUDITLOG_PORT=3000 make compose-up
+```
+
+If the binding file does not exist, compose stops with `bind source path does not exist` instead of starting without credentials. `docker compose up -d` works too; `make compose-up` additionally records the version shown by `auditlog --version`.
+
 ### Build
 
 ```bash
-docker build -t audit-log-viewer .
+make docker-build                      # tags audit-log-viewer:<version> and :latest, with version info
+docker build -t audit-log-viewer .     # plain build (version shows as "dev")
 ```
 
 ### Web Server (default)
@@ -445,6 +470,9 @@ make help
 | `make docker-run` | Run web server in Docker |
 | `make docker-get` | Fetch logs via Docker (stdout) |
 | `make docker-export` | Export logs to local `audit-logs.json` via Docker |
+| `make compose-up` | Build and start the web UI with Docker Compose |
+| `make compose-logs` | Follow the Docker Compose logs |
+| `make compose-down` | Stop and remove the Docker Compose service |
 | `make release` | Cross-compile for macOS, Linux, and Windows |
 
 ### Version info

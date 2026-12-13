@@ -1,10 +1,17 @@
 FROM golang:1.26-alpine AS builder
 
+# Version info shown by "auditlog --version"; set by "make docker-build" / "make compose-up".
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG BUILD_DATE=unknown
+
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /auditlog .
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${BUILD_DATE}" \
+    -o /auditlog .
 
 FROM alpine:3.21
 

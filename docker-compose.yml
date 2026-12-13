@@ -1,0 +1,34 @@
+# Audit Log Viewer web UI: http://localhost:8080
+#
+#   make compose-up      # build with version info and start
+#   docker compose up -d # same, without version info
+#
+# The binding file defaults to ./servicebinding.json. Point elsewhere with:
+#   AUDITLOG_BINDING=$HOME/.config/auditlog/servicebinding.json docker compose up -d
+services:
+  auditlog:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+        COMMIT: ${COMMIT:-unknown}
+        BUILD_DATE: ${BUILD_DATE:-unknown}
+    image: audit-log-viewer:latest
+    container_name: audit-log-viewer
+    command: ["serve"]
+    ports:
+      - "${AUDITLOG_PORT:-8080}:8080"
+    volumes:
+      - type: bind
+        source: ${AUDITLOG_BINDING:-./servicebinding.json}
+        target: /home/appuser/servicebinding.json
+        read_only: true
+        # Fail clearly when the file is missing instead of creating an empty directory.
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8080/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped

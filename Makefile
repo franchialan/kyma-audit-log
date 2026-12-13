@@ -9,7 +9,7 @@ DOCKER_TAG   := $(VERSION)
 
 INSTALL_PATH := /usr/local/bin
 
-.PHONY: help build run serve test lint clean docker-build docker-run install uninstall release
+.PHONY: help build run serve test lint clean docker-build docker-run docker-get docker-export compose-up compose-down compose-logs install uninstall release
 
 ## —— Help ——————————————————————————————————————————————————————
 help: ## Show this help
@@ -41,7 +41,9 @@ clean: ## Remove build artifacts
 
 ## —— Docker ———————————————————————————————————————————————————
 docker-build: ## Build Docker image
-	docker build -t $(DOCKER_IMAGE):$(DOCKER_TAG) -t $(DOCKER_IMAGE):latest .
+	docker build \
+		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_DATE=$(BUILD_DATE) \
+		-t $(DOCKER_IMAGE):$(DOCKER_TAG) -t $(DOCKER_IMAGE):latest .
 	@echo "✅ Built $(DOCKER_IMAGE):$(DOCKER_TAG)"
 
 docker-run: docker-build ## Build and run web server in Docker
@@ -59,6 +61,17 @@ docker-export: docker-build ## Build and export logs to local file (json)
 		-v $$(pwd)/servicebinding.json:/home/appuser/servicebinding.json:ro \
 		-v $$(pwd):/data \
 		$(DOCKER_IMAGE):latest get -o /data/audit-logs.json
+
+## —— Docker Compose ———————————————————————————————————————————
+compose-up: ## Build and start the web UI with docker compose (http://localhost:8080)
+	VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_DATE=$(BUILD_DATE) docker compose up -d --build
+	@echo "✅ Audit Log Viewer at http://localhost:$${AUDITLOG_PORT:-8080}"
+
+compose-down: ## Stop and remove the docker compose service
+	docker compose down
+
+compose-logs: ## Follow the docker compose service logs
+	docker compose logs -f
 
 ## —— Install / Uninstall ——————————————————————————————————————
 install: build ## Install binary to /usr/local/bin
