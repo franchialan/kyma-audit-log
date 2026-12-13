@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/oauth2"
@@ -124,11 +126,54 @@ func fetchAndExport(client *http.Client, timeFrom, timeTo, outputFile, format st
 	}
 
 	fmt.Fprintf(os.Stderr, "Exported %d records to %s (%s)\n", len(allRecords), outputFile, resolvedFormat)
+	if warning := htmlSizeWarning(resolvedFormat, outputFile, len(allRecords)); warning != "" {
+		fmt.Fprintln(os.Stderr, warning)
+	}
 	return nil
+}
+
+// htmlWarnRecords is the record count above which HTML reports get too big for browsers.
+// The report renders every row and takes about 4.5 KB per record (measured: 14,000
+// records 65 MB, 62,000 records 274 MB, 250,000 records 1.1 GB).
+var htmlWarnRecords = 20000
+
+// htmlSizeWarning suggests CSV or JSON when an HTML report has more than htmlWarnRecords records.
+func htmlSizeWarning(format, outputFile string, records int) string {
+	if format != "html" || records <= htmlWarnRecords {
+		return ""
+	}
+	size := ""
+	if info, err := os.Stat(outputFile); err == nil {
+		size = " (" + humanSize(info.Size()) + ")"
+	}
+	base := strings.TrimSuffix(outputFile, filepath.Ext(outputFile))
+	return fmt.Sprintf("Warning: %s has %d records%s; browsers usually can't open HTML files this large. Use -o %s.csv or -o %s.json instead.",
+		outputFile, records, size, base, base)
+}
+
+// humanSize formats a byte count as KB, MB, or GB.
+func humanSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGT"[exp])
 }
 
 // fetchAll retrieves all pages of audit log records and returns them as raw JSON messages.
 func fetchAll(client *http.Client, timeFrom, timeTo string) ([]json.RawMessage, error) {
+	records, _, err := fetchRecords(client, timeFrom, timeTo, 0)
+	return records, err
+}
+
+// fetchRecords retrieves pages until there are no more or, when limit > 0, until
+// limit records were collected; truncated reports whether records were left out.
+func fetchRecords(client *http.Client, timeFrom, timeTo string, limit int) (records []json.RawMessage, truncated bool, err error) {
 	baseURL := config.serviceBinding.URL + "/auditlog/v2/auditlogrecords"
 	handle := ""
 	var allRecords []json.RawMessage
@@ -137,23 +182,23 @@ func fetchAll(client *http.Client, timeFrom, timeTo string) ([]json.RawMessage, 
 	for {
 		pageURL, err := buildURL(baseURL, timeFrom, timeTo, handle)
 		if err != nil {
-			return nil, fmt.Errorf("building request URL: %w", err)
+			return nil, false, fmt.Errorf("building request URL: %w", err)
 		}
 
 		resp, err := getWithRetry(client, pageURL)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		body, err := readResponse(resp)
 		resp.Body.Close()
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		var pageRecords []json.RawMessage
 		if err := json.Unmarshal(body, &pageRecords); err != nil {
-			return nil, fmt.Errorf("parsing page response: %w", err)
+			return nil, false, fmt.Errorf("parsing page response: %w", err)
 		}
 
 		allRecords = append(allRecords, pageRecords...)
@@ -161,12 +206,16 @@ func fetchAll(client *http.Client, timeFrom, timeTo string) ([]json.RawMessage, 
 		fmt.Fprintf(os.Stderr, "Fetched page %d (%d records so far)\n", page, len(allRecords))
 
 		handle = extractHandle(resp.Header.Get("Paging"))
+		if limit > 0 && len(allRecords) >= limit {
+			truncated = len(allRecords) > limit || handle != ""
+			return allRecords[:limit], truncated, nil
+		}
 		if handle == "" {
 			break
 		}
 	}
 
-	return allRecords, nil
+	return allRecords, false, nil
 }
 
 // fetchAllPages retrieves all pages of audit log records, following the server-side

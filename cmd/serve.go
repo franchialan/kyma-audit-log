@@ -162,8 +162,15 @@ var clientFactory = func() (*http.Client, error) {
 	return newClient()
 }
 
-// handleAPILogs returns audit log records as JSON.
-// Query params: time_from, time_to (optional).
+// maxDashboardRecords caps what the dashboard loads into the browser. Records are
+// about 3.8 KB of JSON each (50,000 measured 192 MB), and the page keeps a search
+// index of the same size, so 20,000 (about 75 MB) keeps the tab responsive while
+// the default one-hour range still fits. Downloads via /api/logs/export are not capped.
+var maxDashboardRecords = 20000
+
+// handleAPILogs returns audit log records as JSON, at most maxDashboardRecords.
+// When the range holds more, the response carries X-Auditlog-Truncated: true and
+// X-Auditlog-Limit. Query params: time_from, time_to (optional).
 func handleAPILogs(w http.ResponseWriter, r *http.Request) {
 	timeFrom := r.URL.Query().Get("time_from")
 	timeTo := r.URL.Query().Get("time_to")
@@ -179,13 +186,18 @@ func handleAPILogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	records, err := fetchAll(client, timeFrom, timeTo)
+	records, truncated, err := fetchRecords(client, timeFrom, timeTo, maxDashboardRecords)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "failed to fetch audit logs: "+err.Error())
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Auditlog-Limit", strconv.Itoa(maxDashboardRecords))
+	if truncated {
+		w.Header().Set("X-Auditlog-Truncated", "true")
+		log.Printf("Dashboard request %s → %s truncated to %d records\n", timeFrom, orDefault(timeTo, "now"), maxDashboardRecords)
+	}
 	json.NewEncoder(w).Encode(records)
 }
 
@@ -236,19 +248,9 @@ func writeJSONError(w http.ResponseWriter, code int, msg string) {
 }
 
 func writeCSV(w http.ResponseWriter, records []json.RawMessage) {
-	var parsed []auditRecord
-	for _, raw := range records {
-		var rec auditRecord
-		json.Unmarshal(raw, &rec)
-		parsed = append(parsed, rec)
-	}
-
-	fmt.Fprintln(w, "message_uuid,time,tenant,org_id,space_id,app_or_service_id,als_service_id,user,category,format_version,message")
-	for _, r := range parsed {
-		fmt.Fprintf(w, "%s,%s,%s,%s,%s,%s,%s,%q,%s,%s,%q\n",
-			r.MessageUUID, r.Time, r.Tenant, r.OrgID, r.SpaceID,
-			r.AppOrServiceID, r.AlsServiceID, r.User, r.Category,
-			r.FormatVersion, r.Message)
+	// Headers are already sent, so a failure can only be logged.
+	if err := writeCSVRecords(w, records); err != nil {
+		log.Printf("CSV download failed: %v\n", err)
 	}
 }
 
@@ -308,6 +310,7 @@ const dashboardTemplate = `<!DOCTYPE html>
   .loading .spinner { display: inline-block; width: 20px; height: 20px; border: 3px solid #cbd5e0; border-top-color: #3182ce; border-radius: 50%; animation: spin 0.8s linear infinite; margin-right: 8px; vertical-align: middle; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .empty { text-align: center; padding: 60px 32px; color: #a0aec0; font-size: 15px; }
+  .banner { margin-top: 16px; padding: 12px 16px; border-radius: 6px; background: #fffaf0; border: 1px solid #fbd38d; color: #7b341e; font-size: 13px; }
 
   .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 1000; justify-content: center; align-items: center; }
   .modal-overlay.active { display: flex; }
@@ -352,6 +355,7 @@ const dashboardTemplate = `<!DOCTYPE html>
 </div>
 
 <div class="container">
+  <div id="truncatedBanner" class="banner" style="display:none"></div>
   <div id="tableArea">
     <div class="empty">Click <strong>Fetch Logs</strong> or select a quick time range to load audit logs.</div>
   </div>
@@ -367,6 +371,10 @@ const dashboardTemplate = `<!DOCTYPE html>
 <script>
 let allRecords = [];
 let sortCol = -1, sortAsc = true;
+// Lower-cased text of each record, built once per fetch so search stays fast.
+let searchIndex = [];
+// The table shows at most this many rows; search, filter, and sort use every loaded record.
+const MAX_RENDERED_ROWS = 2000;
 
 // Range passed via "auditlog serve --time-from/--time-to" (UTC, may be empty).
 const initialRange = { from: {{.TimeFrom}}, to: {{.TimeTo}} };
@@ -422,6 +430,7 @@ async function fetchLogs() {
   if (timeFrom) url += 'time_from=' + encodeURIComponent(timeFrom) + '&';
   if (timeTo) url += 'time_to=' + encodeURIComponent(timeTo) + '&';
 
+  showTruncation(false);
   document.getElementById('tableArea').innerHTML = '<div class="loading"><span class="spinner"></span>Fetching audit logs...</div>';
 
   try {
@@ -432,6 +441,7 @@ async function fetchLogs() {
     }
     allRecords = await resp.json();
     if (!allRecords) allRecords = [];
+    showTruncation(resp.headers.get('X-Auditlog-Truncated') === 'true', resp.headers.get('X-Auditlog-Limit'));
     renderTable();
   } catch (e) {
     document.getElementById('tableArea').innerHTML = '<div class="empty" style="color:#c53030">Error: ' + e.message + '</div>';
@@ -457,12 +467,29 @@ function extractUsername(user) {
   return user.length > 60 ? user.slice(0,57) + '...' : user;
 }
 
+function showTruncation(truncated, limit) {
+  const banner = document.getElementById('truncatedBanner');
+  if (!truncated) {
+    banner.style.display = 'none';
+    banner.textContent = '';
+    return;
+  }
+  const n = Number(limit).toLocaleString('en-US');
+  banner.textContent = 'This range has more than ' + n + ' records, so only the first ' + n +
+    ' were loaded to keep the browser responsive. Narrow the range, or use ⬇ CSV / ⬇ JSON to download all of them.';
+  banner.style.display = 'block';
+}
+
 function renderTable() {
   if (allRecords.length === 0) {
     document.getElementById('tableArea').innerHTML = '<div class="empty">No records found for the selected time range.</div>';
     document.getElementById('toolbar').style.display = 'none';
     return;
   }
+
+  searchIndex = allRecords.map(r => JSON.stringify(r).toLowerCase());
+  sortCol = -1;
+  sortAsc = true;
 
   // Populate category filter
   const cats = [...new Set(allRecords.map(r => r.category))].sort();
@@ -475,16 +502,52 @@ function renderTable() {
   });
 
   document.getElementById('toolbar').style.display = 'flex';
-  document.getElementById('stats').textContent = 'Showing ' + allRecords.length + ' of ' + allRecords.length + ' records';
 
   let html = '<table id="logTable"><thead><tr>';
   const cols = ['Time', 'Category', 'User', 'Tenant', 'Message UUID', 'Message'];
   cols.forEach((c, i) => {
     html += '<th onclick="sortTableBy(' + i + ')">' + c + ' <span class="sort-icon">⇅</span></th>';
   });
-  html += '</tr></thead><tbody>';
+  html += '</tr></thead><tbody id="logBody"></tbody></table>';
+  document.getElementById('tableArea').innerHTML = html;
+  applyView();
+}
 
-  allRecords.forEach((r, idx) => {
+function sortValue(r, col) {
+  switch (col) {
+    case 0: return r.time || '';
+    case 1: return r.category || '';
+    case 2: return extractUsername(r.user || '');
+    case 3: return r.tenant || '';
+    case 4: return r.message_uuid || '';
+    default: return '';
+  }
+}
+
+// applyView filters and sorts every loaded record, then renders at most MAX_RENDERED_ROWS rows.
+function applyView() {
+  const body = document.getElementById('logBody');
+  if (!body) return;
+  const search = document.getElementById('search').value.toLowerCase();
+  const category = document.getElementById('categoryFilter').value;
+
+  const view = [];
+  for (let i = 0; i < allRecords.length; i++) {
+    if (category && allRecords[i].category !== category) continue;
+    if (search && !searchIndex[i].includes(search)) continue;
+    view.push(i);
+  }
+  if (sortCol >= 0) {
+    view.sort((a, b) => {
+      const va = sortValue(allRecords[a], sortCol), vb = sortValue(allRecords[b], sortCol);
+      return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+    });
+  }
+
+  const shown = view.slice(0, MAX_RENDERED_ROWS);
+  let html = '';
+  shown.forEach(idx => {
+    const r = allRecords[idx];
     html += '<tr data-idx="' + idx + '">';
     html += '<td style="white-space:nowrap">' + esc(r.time) + '</td>';
     html += '<td><span class="badge ' + categoryClass(r.category) + '">' + esc(r.category) + '</span></td>';
@@ -494,9 +557,13 @@ function renderTable() {
     html += '<td class="msg-cell" onclick="showMsg(' + idx + ')" title="Click to expand">📋 View details</td>';
     html += '</tr>';
   });
+  body.innerHTML = html;
 
-  html += '</tbody></table>';
-  document.getElementById('tableArea').innerHTML = html;
+  const fmt = n => n.toLocaleString('en-US');
+  let stats = 'Showing ' + fmt(shown.length) + ' of ' + fmt(view.length) + ' matching records';
+  if (view.length !== allRecords.length) stats += ' (' + fmt(allRecords.length) + ' loaded)';
+  if (view.length > shown.length) stats += ' · refine the search or filter to see the rest';
+  document.getElementById('stats').textContent = stats;
 }
 
 function esc(s) {
@@ -525,46 +592,21 @@ function showMsg(idx) {
 }
 
 function filterTable() {
-  const search = document.getElementById('search').value.toLowerCase();
-  const category = document.getElementById('categoryFilter').value;
-  const rows = document.querySelectorAll('#logTable tbody tr');
-  let visible = 0;
-
-  rows.forEach(row => {
-    const idx = parseInt(row.dataset.idx);
-    const r = allRecords[idx];
-    const text = JSON.stringify(r).toLowerCase();
-    const matchSearch = !search || text.includes(search);
-    const matchCategory = !category || r.category === category;
-    const show = matchSearch && matchCategory;
-    row.classList.toggle('hidden', !show);
-    if (show) visible++;
-  });
-
-  document.getElementById('stats').textContent = 'Showing ' + visible + ' of ' + allRecords.length + ' records';
+  applyView();
 }
 
 function sortTableBy(col) {
   const table = document.getElementById('logTable');
   if (!table) return;
-  const tbody = table.querySelector('tbody');
-  const rows = Array.from(tbody.querySelectorAll('tr'));
-  const ths = table.querySelectorAll('th');
 
   if (sortCol === col) { sortAsc = !sortAsc; } else { sortCol = col; sortAsc = true; }
 
-  ths.forEach((th, i) => {
+  table.querySelectorAll('th').forEach((th, i) => {
     th.classList.remove('sorted-asc', 'sorted-desc');
     if (i === col) th.classList.add(sortAsc ? 'sorted-asc' : 'sorted-desc');
   });
 
-  rows.sort((a, b) => {
-    const va = a.cells[col].textContent.trim();
-    const vb = b.cells[col].textContent.trim();
-    return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
-  });
-
-  rows.forEach(row => tbody.appendChild(row));
+  applyView();
 }
 
 function exportData(format) {

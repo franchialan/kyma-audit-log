@@ -362,6 +362,7 @@ The web UI at **http://localhost:8080** provides:
 - ⏱ **Quick time ranges** — Buttons for Last 15 min, 1 hour, 24 hours, 7 days
 - 📅 **Custom range** — Date/time pickers with second precision, in **UTC** (same as the CLI and the record timestamps); an empty From means one hour before To
 - ⚠️ **Large ranges** — Ranges longer than a day ask for confirmation before fetching or downloading
+- 📦 **Large results** — Loads at most 20,000 records (about 75 MB) and shows the first 2,000 rows; search, category filter, and sort cover every loaded record. When the range has more, a banner says so. ⬇ CSV / ⬇ JSON always download the whole range
 - 🔒 **Local only** — Reachable from this machine only (`127.0.0.1`), since it shows audit logs with your credentials
 - 🚀 **Pre-filled range** — Start with `auditlog serve --time-from ... --time-to ...` to open with that range loaded
 - 🔍 **Full-text search** — Filters across all fields in real time
@@ -375,9 +376,9 @@ The web UI at **http://localhost:8080** provides:
 | Endpoint | Description |
 |---|---|
 | `GET /` | Web dashboard |
-| `GET /api/logs?time_from=...&time_to=...` | Returns logs as JSON |
+| `GET /api/logs?time_from=...&time_to=...` | Returns logs as JSON, at most 20,000 records; `X-Auditlog-Truncated: true` when the range has more |
 | `GET /api/logs/export?format=json&time_from=...&time_to=...` | Download as JSON file |
-| `GET /api/logs/export?format=csv&time_from=...&time_to=...` | Download as CSV file |
+| `GET /api/logs/export?format=csv&time_from=...&time_to=...` | Download as CSV file (every record in the range) |
 
 ---
 
@@ -389,7 +390,7 @@ The web UI at **http://localhost:8080** provides:
 | **CSV** | `.csv` | Comma-separated values — opens in Excel, Google Sheets, etc. |
 | **HTML** | `.html` | Interactive report — sortable columns, search, category filter, click-to-expand messages |
 
-> **Large ranges:** prefer CSV or JSON. In a busy subaccount one hour can hold more than 10,000 records; a 20-day HTML report of about 250,000 records came out at 1.1 GB, too big for a browser to open.
+> **Large ranges:** prefer CSV or JSON. In a busy subaccount one hour can hold more than 10,000 records; a 20-day HTML report of about 250,000 records came out at 1.1 GB, too big for a browser to open. `auditlog get` prints a warning with the file size when an HTML report has more than 20,000 records.
 
 ### Audit Log Categories
 

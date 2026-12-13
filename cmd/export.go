@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,23 +65,18 @@ func exportJSON(records []json.RawMessage, outputFile string) error {
 
 // exportCSV writes records as a CSV file with headers.
 func exportCSV(records []json.RawMessage, outputFile string) error {
-	var parsed []auditRecord
-	for _, raw := range records {
-		var r auditRecord
-		if err := json.Unmarshal(raw, &r); err != nil {
-			return fmt.Errorf("parsing record: %w", err)
-		}
-		parsed = append(parsed, r)
-	}
-
 	f, err := os.Create(outputFile)
 	if err != nil {
 		return fmt.Errorf("creating file %s: %w", outputFile, err)
 	}
 	defer f.Close()
+	return writeCSVRecords(f, records)
+}
 
-	w := csv.NewWriter(f)
-	defer w.Flush()
+// writeCSVRecords writes records as standard CSV (RFC 4180) with a header row.
+// Used by both "auditlog get -o file.csv" and the dashboard download.
+func writeCSVRecords(out io.Writer, records []json.RawMessage) error {
+	w := csv.NewWriter(out)
 
 	headers := []string{
 		"message_uuid", "time", "tenant", "org_id", "space_id",
@@ -91,7 +87,11 @@ func exportCSV(records []json.RawMessage, outputFile string) error {
 		return fmt.Errorf("writing CSV headers: %w", err)
 	}
 
-	for _, r := range parsed {
+	for _, raw := range records {
+		var r auditRecord
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return fmt.Errorf("parsing record: %w", err)
+		}
 		row := []string{
 			r.MessageUUID, r.Time, r.Tenant, r.OrgID, r.SpaceID,
 			r.AppOrServiceID, r.AlsServiceID, r.User, r.Category,
@@ -102,6 +102,10 @@ func exportCSV(records []json.RawMessage, outputFile string) error {
 		}
 	}
 
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return fmt.Errorf("writing CSV: %w", err)
+	}
 	return nil
 }
 
