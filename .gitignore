@@ -1,4 +1,5 @@
 servicebinding.json
+bin/
 *.csv
 *.html
 logs.json

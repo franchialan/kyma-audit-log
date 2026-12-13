@@ -281,6 +281,64 @@ The web UI at **http://localhost:8080** provides:
 
 ---
 
+## Install via Homebrew
+
+```bash
+brew install --formula ./Formula/auditlog.rb
+```
+
+After installation, the `auditlog` command is available globally:
+
+```bash
+auditlog get
+auditlog serve
+auditlog --version
+```
+
+To uninstall:
+
+```bash
+brew uninstall auditlog
+```
+
+---
+
+## Makefile
+
+All common tasks are available via `make`:
+
+```bash
+make help
+```
+
+| Command | Description |
+|---|---|
+| `make build` | Build the binary to `bin/auditlog` |
+| `make run` | Build and fetch logs (stdout) |
+| `make serve` | Build and start the web server |
+| `make test` | Run all tests (verbose) |
+| `make test-short` | Run tests (compact output) |
+| `make lint` | Run `go vet` |
+| `make clean` | Remove `bin/` |
+| `make install` | Install binary to `/usr/local/bin` |
+| `make uninstall` | Remove from `/usr/local/bin` |
+| `make docker-build` | Build Docker image |
+| `make docker-run` | Run web server in Docker |
+| `make docker-get` | Fetch logs via Docker (stdout) |
+| `make docker-export` | Export logs to local `audit-logs.json` via Docker |
+| `make release` | Cross-compile for macOS, Linux, and Windows |
+
+### Version info
+
+The build injects version, commit, and date into the binary:
+
+```bash
+$ make build && ./bin/auditlog --version
+auditlog v1.0.0 (commit: d243ae7, built: 2026-12-13T17:31:18Z)
+```
+
+---
+
 ## Notes
 
 - The service returns up to 500 records per page. The tool follows pagination automatically so you always get the full result.
