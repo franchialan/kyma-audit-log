@@ -281,24 +281,38 @@ The web UI at **http://localhost:8080** provides:
 
 ---
 
-## Install via Homebrew
+## Install
+
+### Option 1: make install (recommended)
 
 ```bash
-brew install --formula ./Formula/auditlog.rb
+git clone https://github.tools.sap/I741874/kyma-audit-log.git
+cd kyma-audit-log
+make install
 ```
 
-After installation, the `auditlog` command is available globally:
+This builds the binary and copies it to `/usr/local/bin/auditlog`.
+
+### Option 2: go install
+
+```bash
+GOFLAGS=-mod=mod go install github.tools.sap/I741874/kyma-audit-log@latest
+```
+
+### Uninstall
+
+```bash
+make uninstall
+# or
+rm /usr/local/bin/auditlog
+```
+
+After installation:
 
 ```bash
 auditlog get
 auditlog serve
 auditlog --version
-```
-
-To uninstall:
-
-```bash
-brew uninstall auditlog
 ```
 
 ---
