@@ -68,13 +68,13 @@ BINDING=~/.config/auditlog/servicebinding.json
 
 # Fixed range
 auditlog get -b $BINDING \
-  --time-from 2026-11-01T00:00:00 \
-  --time-to   2026-11-20T23:59:59
+  --time-from 2026-11-10T00:00:00 \
+  --time-to   2026-11-11T23:59:59
 
 # Fixed range exported as an HTML report
 auditlog get -b $BINDING \
-  --time-from 2026-11-01T00:00:00 \
-  --time-to   2026-11-20T23:59:59 \
+  --time-from 2026-11-10T00:00:00 \
+  --time-to   2026-11-11T23:59:59 \
   -o report.html
 
 # Last 24 hours (macOS date syntax)
@@ -163,8 +163,8 @@ go run main.go get
 
 # Fetch logs for a specific time range
 go run main.go get \
-  --time-from 2026-11-01T00:00:00 \
-  --time-to 2026-11-20T23:59:59
+  --time-from 2026-11-10T00:00:00 \
+  --time-to 2026-11-11T23:59:59
 
 # Fetch last 15 minutes
 go run main.go get \
@@ -182,8 +182,8 @@ go run main.go get -o report.html
 
 # Export with time range + format
 go run main.go get \
-  --time-from 2026-11-01T00:00:00 \
-  --time-to 2026-11-20T23:59:59 \
+  --time-from 2026-11-10T00:00:00 \
+  --time-to 2026-11-11T23:59:59 \
   -o report.html
 
 # Use a different binding file
@@ -294,8 +294,8 @@ docker run --rm \
 docker run --rm \
   -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   audit-log-viewer get \
-  --time-from 2026-11-01T00:00:00 \
-  --time-to 2026-11-20T23:59:59
+  --time-from 2026-11-10T00:00:00 \
+  --time-to 2026-11-11T23:59:59
 
 # Export to a local file (mount current dir as /data)
 docker run --rm \
@@ -314,8 +314,8 @@ docker run --rm \
   -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   -v $(pwd):/data \
   audit-log-viewer get \
-  --time-from 2026-11-01T00:00:00 \
-  --time-to 2026-11-20T23:59:59 \
+  --time-from 2026-11-10T00:00:00 \
+  --time-to 2026-11-11T23:59:59 \
   -o /data/report.html
 ```
 
@@ -388,6 +388,8 @@ The web UI at **http://localhost:8080** provides:
 | **JSON** | `.json` | Pretty-printed JSON array — default format |
 | **CSV** | `.csv` | Comma-separated values — opens in Excel, Google Sheets, etc. |
 | **HTML** | `.html` | Interactive report — sortable columns, search, category filter, click-to-expand messages |
+
+> **Large ranges:** prefer CSV or JSON. In a busy subaccount one hour can hold more than 10,000 records; a 20-day HTML report of about 250,000 records came out at 1.1 GB, too big for a browser to open.
 
 ### Audit Log Categories
 
@@ -484,7 +486,7 @@ The build injects version, commit, and date into the binary:
 
 ```bash
 $ make build && ./bin/auditlog --version
-auditlog v1.0.4 (commit: ff8d117, built: 2026-12-13T19:13:49Z)
+auditlog v1.0.6 (commit: 6e04018, built: 2026-12-13T19:42:15Z)
 ```
 
 ---
