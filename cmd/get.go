@@ -41,8 +41,11 @@ Logs can be retrieved for the last 90 days only.
 
 When --time-from and --time-to are both omitted and the command runs in a
 terminal, it asks for the range interactively (dates like 2026-11-10 are
-accepted there). Press Enter to keep the API default: the last 30 days.
-In scripts (no terminal) it uses the default without asking.
+accepted there). In scripts (no terminal) it never asks.
+
+Without --time-from, the range starts one hour before --time-to (or now).
+Busy subaccounts produce more than 10,000 records per hour, so ranges longer
+than a day print a warning and can take several minutes.
 
 Use --output to export all records to a file. The format is auto-detected
 from the file extension (.json, .csv, .html) or can be set with --format.
@@ -53,15 +56,20 @@ Example:
   auditlog get -o logs.csv
   auditlog get -o report --format html`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			now := nowFunc()
 			if timeFrom == "" && timeTo == "" && isInteractive() {
 				var err error
-				timeFrom, timeTo, err = promptTimeRange(cmd.InOrStdin(), cmd.ErrOrStderr(), nowFunc())
+				timeFrom, timeTo, err = promptTimeRange(cmd.InOrStdin(), cmd.ErrOrStderr(), now)
 				if err != nil {
 					return err
 				}
 			}
-			if err := validateTimeRange(timeFrom, timeTo, nowFunc()); err != nil {
+			if err := validateTimeRange(timeFrom, timeTo, now); err != nil {
 				return err
+			}
+			timeFrom = applyDefaultRange(timeFrom, timeTo, now)
+			if warning := rangeWarning(timeFrom, timeTo, now); warning != "" {
+				fmt.Fprintln(cmd.ErrOrStderr(), warning)
 			}
 
 			client, err := newClient()
@@ -82,7 +90,7 @@ Example:
 		},
 	}
 
-	cmd.Flags().StringVar(&timeFrom, "time-from", "", "Start of time range in UTC, within the last 90 days (format: 2006-01-02T15:04:05)")
+	cmd.Flags().StringVar(&timeFrom, "time-from", "", "Start of time range in UTC, within the last 90 days (format: 2006-01-02T15:04:05; default: 1 hour before --time-to)")
 	cmd.Flags().StringVar(&timeTo, "time-to", "", "End of time range in UTC (format: 2006-01-02T15:04:05)")
 	cmd.Flags().StringVarP(&outputFile, "output", "o", "", "Export records to a file (supports .json, .csv, .html)")
 	cmd.Flags().StringVarP(&format, "format", "f", "", "Output format: json, csv, or html (auto-detected from file extension)")
@@ -132,9 +140,9 @@ func fetchAll(client *http.Client, timeFrom, timeTo string) ([]json.RawMessage, 
 			return nil, fmt.Errorf("building request URL: %w", err)
 		}
 
-		resp, err := client.Get(pageURL)
+		resp, err := getWithRetry(client, pageURL)
 		if err != nil {
-			return nil, fmt.Errorf("making request: %w", err)
+			return nil, err
 		}
 
 		body, err := readResponse(resp)
@@ -173,9 +181,9 @@ func fetchAllPages(client *http.Client, timeFrom, timeTo string) error {
 			return fmt.Errorf("building request URL: %w", err)
 		}
 
-		resp, err := client.Get(pageURL)
+		resp, err := getWithRetry(client, pageURL)
 		if err != nil {
-			return fmt.Errorf("making request: %w", err)
+			return err
 		}
 
 		body, err := readResponse(resp)

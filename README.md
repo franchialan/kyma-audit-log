@@ -61,7 +61,7 @@ The binding file is found automatically, in this order: `-b <file>`, `$AUDITLOG_
 
 ##### Filtering by time range
 
-Use `--time-from` and `--time-to`. Times are **UTC**, format `YYYY-MM-DDTHH:MM:SS`. Logs can be retrieved for the **last 90 days** only; older dates are rejected with an error. Without the flags, `auditlog get` asks for the range when run in a terminal (see [Interactive time range](#interactive-time-range)), and uses the API default of the last 30 days in scripts.
+Use `--time-from` and `--time-to`. Times are **UTC**, format `YYYY-MM-DDTHH:MM:SS`. Logs can be retrieved for the **last 90 days** only; older dates are rejected with an error. Without the flags, `auditlog get` asks for the range when run in a terminal (see [Interactive time range](#interactive-time-range)), and uses the last hour in scripts. Ranges longer than a day print a warning: busy subaccounts produce more than 10,000 records per hour.
 
 ```bash
 BINDING=~/.config/auditlog/servicebinding.json
@@ -139,15 +139,15 @@ The container runs the web server and forwards port 8080, so the range, search, 
 
 ### Interactive time range
 
-Run `auditlog get` in a terminal without `--time-from` / `--time-to` and it asks for the range. It shows the earliest date you can still retrieve (logs are kept for **90 days**), accepts `YYYY-MM-DD` (a whole day) or `YYYY-MM-DDTHH:MM:SS`, and asks again when an answer is invalid. Press Enter to keep the default (last 30 days, until now).
+Run `auditlog get` in a terminal without `--time-from` / `--time-to` and it asks for the range. It shows the earliest date you can still retrieve (logs are kept for **90 days**), accepts `YYYY-MM-DD` (a whole day) or `YYYY-MM-DDTHH:MM:SS`, and asks again when an answer is invalid. Press Enter to keep the default: **the last hour** (busy subaccounts produce more than 10,000 records per hour, so the default stays small).
 
 ```text
 $ auditlog get -b ~/.config/auditlog/servicebinding.json -o report.html
 Audit logs are retained for 90 days (earliest: 2026-09-14T18:56:24 UTC).
-Enter the range in UTC as YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS. Press Enter for the default.
-From [last 30 days]: 2026-08-01
+Enter the range in UTC as YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS. Press Enter for the default (the last hour).
+From [1 hour before To]: 2026-08-01
   ✗ From 2026-08-01T00:00:00 is older than the 90-day retention limit (earliest allowed: 2026-09-14T18:56:24 UTC)
-From [last 30 days]: 2026-11-10
+From [1 hour before To]: 2026-11-10
 To   [now]: 2026-11-11
 Fetching 2026-11-10T00:00:00 → 2026-11-11T23:59:59 (UTC)
 Exported 192 records to report.html (html)
@@ -158,7 +158,7 @@ When the flags are given, or when the command does not run in a terminal (script
 ### CLI Examples
 
 ```bash
-# Fetch logs to stdout (asks for the date range in a terminal; last 30 days in scripts)
+# Fetch logs to stdout (asks for the date range in a terminal; the last hour in scripts)
 go run main.go get
 
 # Fetch logs for a specific time range
@@ -233,7 +233,7 @@ make compose-down    # stop and remove
 | Variable | Description | Default |
 |---|---|---|
 | `AUDITLOG_BINDING` | Path to the service binding file (use `$HOME`, not `~`) | `./servicebinding.json` |
-| `AUDITLOG_PORT` | Port on your machine | `8080` |
+| `AUDITLOG_PORT` | Port on your machine (published on `127.0.0.1` only) | `8080` |
 
 ```bash
 AUDITLOG_BINDING=$HOME/.config/auditlog/servicebinding.json AUDITLOG_PORT=3000 make compose-up
@@ -251,7 +251,7 @@ docker build -t audit-log-viewer .     # plain build (version shows as "dev")
 ### Web Server (default)
 
 ```bash
-docker run -p 8080:8080 \
+docker run -p 127.0.0.1:8080:8080 \
   -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   audit-log-viewer
 ```
@@ -261,16 +261,17 @@ Open **http://localhost:8080** in your browser.
 #### Custom port
 
 ```bash
-docker run -p 3000:3000 \
+# The container always listens on 8080; change only the port on your machine
+docker run -p 127.0.0.1:3000:8080 \
   -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
-  audit-log-viewer serve --port 3000
+  audit-log-viewer
 ```
 
 #### Run in background
 
 ```bash
 docker run -d --name audit-log-viewer \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -v $HOME/.config/auditlog/servicebinding.json:/home/appuser/servicebinding.json:ro \
   audit-log-viewer
 
@@ -328,7 +329,7 @@ Fetch audit log records from the API.
 
 | Flag | Description | Default |
 |---|---|---|
-| `--time-from` | Start of the time range (UTC, format: `2006-01-02T15:04:05`), within the last 90 days | Asked in a terminal; otherwise service default (30 days back) |
+| `--time-from` | Start of the time range (UTC, format: `2006-01-02T15:04:05`), within the last 90 days | Asked in a terminal; otherwise 1 hour before `--time-to` |
 | `--time-to` | End of the time range (UTC) | Asked in a terminal; otherwise now |
 | `--output` / `-o` | Export records to a file (.json, .csv, .html) | _(stdout)_ |
 | `--format` / `-f` | Output format: `json`, `csv`, or `html` | Auto-detected from extension |
@@ -340,6 +341,7 @@ Start the web server.
 | Flag | Description | Default |
 |---|---|---|
 | `--port` / `-p` | Port to listen on | `8080` |
+| `--host` | Address to listen on. The dashboard shows audit logs with your credentials, so it only accepts connections from this machine by default; `0.0.0.0` exposes it to other machines | `127.0.0.1` |
 | `--time-from` | Pre-fill the dashboard start time (UTC, format: `2006-01-02T15:04:05`) | _(empty)_ |
 | `--time-to` | Pre-fill the dashboard end time (UTC) | _(empty)_ |
 
@@ -358,7 +360,9 @@ When `--time-from` or `--time-to` is set, the dashboard opens with that range fi
 The web UI at **http://localhost:8080** provides:
 
 - ⏱ **Quick time ranges** — Buttons for Last 15 min, 1 hour, 24 hours, 7 days
-- 📅 **Custom range** — Date/time pickers with second precision, in **UTC** (same as the CLI and the record timestamps)
+- 📅 **Custom range** — Date/time pickers with second precision, in **UTC** (same as the CLI and the record timestamps); an empty From means one hour before To
+- ⚠️ **Large ranges** — Ranges longer than a day ask for confirmation before fetching or downloading
+- 🔒 **Local only** — Reachable from this machine only (`127.0.0.1`), since it shows audit logs with your credentials
 - 🚀 **Pre-filled range** — Start with `auditlog serve --time-from ... --time-to ...` to open with that range loaded
 - 🔍 **Full-text search** — Filters across all fields in real time
 - 🏷️ **Category filter** — Dropdown auto-populated from results
@@ -490,7 +494,9 @@ auditlog v1.0.4 (commit: ff8d117, built: 2026-12-13T19:13:49Z)
 - Logs can be retrieved for the last 90 days. Older dates are rejected by `get`, `serve`, and the dashboard instead of silently returning no records.
 - The service returns up to 500 records per page. The tool follows pagination automatically so you always get the full result.
 - Logs are not immediately available after an event occurs — there may be a short delay before they appear.
-- The API rate limit is 4–8 requests per second, depending on your region. For large time ranges, this is handled transparently.
+- The API rate limit is 4–8 requests per second, depending on your region. Requests rejected with HTTP 429 (rate limit) or 503 are retried up to 5 times, waiting for `Retry-After` when the API sends it, otherwise 1, 2, 4, 8, and 16 seconds.
+- Without a start time the range is the last hour. Busy subaccounts produce more than 10,000 records per hour (roughly 55 MB of JSON), so ranges longer than a day print a warning in the terminal and ask for confirmation in the dashboard.
+- The dashboard uses your credentials and shows audit logs, so `auditlog serve`, `brew services`, and `docker compose` only accept connections from this machine (`127.0.0.1`).
 - The Docker image is ~18 MB (multi-stage build, Alpine-based, non-root user).
 
 

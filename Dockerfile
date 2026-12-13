@@ -26,4 +26,6 @@ WORKDIR /home/appuser
 EXPOSE 8080
 
 ENTRYPOINT ["auditlog"]
-CMD ["serve"]
+# Inside the container the server must listen on all interfaces so the published
+# port reaches it; publish it on 127.0.0.1 on the host (see docker-compose.yml).
+CMD ["serve", "--host", "0.0.0.0"]

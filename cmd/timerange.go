@@ -21,6 +21,48 @@ const retentionDays = 90
 // nowFunc returns the current time; overridden in tests.
 var nowFunc = time.Now
 
+// defaultRange is used when no start time is given. Busy subaccounts produce more
+// than 10,000 records per hour, so the default stays small.
+const defaultRange = time.Hour
+
+// largeRange is the span above which fetching can take minutes and produce large files.
+const largeRange = 24 * time.Hour
+
+// applyDefaultRange returns from, or one hour before to (or now) when from is empty.
+// The inputs must already be validated.
+func applyDefaultRange(from, to string, now time.Time) string {
+	if from != "" {
+		return from
+	}
+	end := now.UTC().Truncate(time.Second)
+	if to != "" {
+		if t, err := time.Parse(timeLayout, to); err == nil {
+			end = t
+		}
+	}
+	return end.Add(-defaultRange).Format(timeLayout)
+}
+
+// rangeWarning explains the cost of ranges longer than largeRange; it returns "" otherwise.
+func rangeWarning(from, to string, now time.Time) string {
+	start, err := time.Parse(timeLayout, from)
+	if err != nil {
+		return ""
+	}
+	end := now.UTC()
+	if to != "" {
+		if end, err = time.Parse(timeLayout, to); err != nil {
+			return ""
+		}
+	}
+	span := end.Sub(start)
+	if span <= largeRange {
+		return ""
+	}
+	return fmt.Sprintf("Warning: this range covers %.1f days. Busy subaccounts can have more than 10,000 records "+
+		"per hour, so this can take several minutes and produce large files.", span.Hours()/24)
+}
+
 // earliestAllowed is the oldest timestamp that can still be retrieved.
 func earliestAllowed(now time.Time) time.Time {
 	return now.UTC().Add(-retentionDays * 24 * time.Hour).Truncate(time.Second)
@@ -85,18 +127,18 @@ var isInteractive = func() bool {
 }
 
 // promptTimeRange asks for the time range on out and reads the answers from in.
-// Empty answers keep the API defaults (last 30 days, until now). Invalid answers are
-// explained and asked again.
+// An empty From means one hour before To (or now); an empty To means now.
+// Invalid answers are explained and asked again.
 func promptTimeRange(in io.Reader, out io.Writer, now time.Time) (from, to string, err error) {
 	scanner := bufio.NewScanner(in)
 	earliest := earliestAllowed(now)
 
 	fmt.Fprintf(out, "Audit logs are retained for %d days (earliest: %s UTC).\n", retentionDays, earliest.Format(timeLayout))
-	fmt.Fprintln(out, "Enter the range in UTC as YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS. Press Enter for the default.")
+	fmt.Fprintln(out, "Enter the range in UTC as YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS. Press Enter for the default (the last hour).")
 
 	var fromT time.Time
 	for {
-		answer, ok := ask(scanner, out, "From [last 30 days]: ")
+		answer, ok := ask(scanner, out, "From [1 hour before To]: ")
 		if !ok {
 			return "", "", errNoInput(scanner)
 		}
@@ -138,7 +180,8 @@ func promptTimeRange(in io.Reader, out io.Writer, now time.Time) (from, to strin
 		break
 	}
 
-	fmt.Fprintf(out, "Fetching %s → %s (UTC)\n", orDefault(from, "last 30 days"), orDefault(to, "now"))
+	from = applyDefaultRange(from, to, now)
+	fmt.Fprintf(out, "Fetching %s → %s (UTC)\n", from, orDefault(to, "now"))
 	return from, to, nil
 }
 

@@ -15,9 +15,10 @@ services:
         BUILD_DATE: ${BUILD_DATE:-unknown}
     image: audit-log-viewer:latest
     container_name: audit-log-viewer
-    command: ["serve"]
+    command: ["serve", "--host", "0.0.0.0"]
     ports:
-      - "${AUDITLOG_PORT:-8080}:8080"
+      # Only reachable from this machine: the dashboard exposes audit logs.
+      - "127.0.0.1:${AUDITLOG_PORT:-8080}:8080"
     volumes:
       - type: bind
         source: ${AUDITLOG_BINDING:-./servicebinding.json}

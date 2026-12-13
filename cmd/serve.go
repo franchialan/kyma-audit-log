@@ -3,12 +3,15 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +28,7 @@ type serverOptions struct {
 
 func newServeCmd() *cobra.Command {
 	var port int
+	var host string
 	var opts serverOptions
 
 	cmd := &cobra.Command{
@@ -36,37 +40,68 @@ filter, and export audit log records from the SAP Audit Log Service.
 The server fetches logs on demand via the /api/logs endpoint and renders
 an interactive dashboard at the root URL. All times are in UTC.
 
+The dashboard uses your credentials and shows audit logs, so it only listens
+on 127.0.0.1 by default. Use --host 0.0.0.0 only inside a container or when
+you really want other machines to reach it.
+
 Use --time-from and --time-to to open the dashboard with that range
 pre-filled and loaded. The range can still be changed in the browser.
 Logs can be retrieved for the last 90 days.
 
 Example:
   auditlog serve
-  auditlog serve --port 8080
+  auditlog serve --port 8081
   auditlog serve --time-from 2026-11-12T00:00:00 --time-to 2026-11-13T23:59:59`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := validateTimeRange(opts.TimeFrom, opts.TimeTo, nowFunc()); err != nil {
 				return err
 			}
-			return runServer(port, opts)
+			return runServer(host, port, opts)
 		},
 	}
 
 	cmd.Flags().IntVarP(&port, "port", "p", 8080, "Port to listen on")
+	cmd.Flags().StringVar(&host, "host", "127.0.0.1", "Address to listen on (0.0.0.0 exposes the dashboard to other machines)")
 	cmd.Flags().StringVar(&opts.TimeFrom, "time-from", "", "Pre-fill the dashboard start time in UTC (format: 2006-01-02T15:04:05)")
 	cmd.Flags().StringVar(&opts.TimeTo, "time-to", "", "Pre-fill the dashboard end time in UTC (format: 2006-01-02T15:04:05)")
 	return cmd
 }
 
-func runServer(port int, opts serverOptions) error {
-	mux := newServeMux(opts)
+// listen opens the server socket before anything is logged, so a busy port is
+// reported clearly instead of after a misleading "running" message.
+func listen(host string, port int) (net.Listener, error) {
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return nil, fmt.Errorf("port %d is already in use on %s: another auditlog may be running "+
+				"(check \"brew services info auditlog\" and \"docker ps\"), or pick another port with --port", port, host)
+		}
+		return nil, fmt.Errorf("listening on %s: %w", addr, err)
+	}
+	return ln, nil
+}
 
-	addr := fmt.Sprintf(":%d", port)
+// dashboardURL is the address to open in a browser for the given listen host.
+func dashboardURL(host string, port int) string {
+	switch host {
+	case "", "0.0.0.0", "::", "127.0.0.1", "::1", "localhost":
+		return fmt.Sprintf("http://localhost:%d", port)
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+func runServer(host string, port int, opts serverOptions) error {
+	ln, err := listen(host, port)
+	if err != nil {
+		return err
+	}
+
 	srv := &http.Server{
-		Addr:         addr,
-		Handler:      mux,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 5 * time.Minute,
+		Handler:     newServeMux(opts),
+		ReadTimeout: 10 * time.Second,
+		// Large ranges can take several minutes to fetch before the response starts.
+		WriteTimeout: 30 * time.Minute,
 		IdleTimeout:  60 * time.Second,
 	}
 
@@ -80,12 +115,16 @@ func runServer(port int, opts serverOptions) error {
 		srv.Shutdown(ctx)
 	}()
 
-	log.Printf("Audit Log Viewer running at http://localhost%s\n", addr)
+	log.Printf("Audit Log Viewer running at %s (listening on %s)\n", dashboardURL(host, port), ln.Addr())
+	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+		log.Printf("Note: listening on %s. Expected inside a container (publish the port on 127.0.0.1, as docker-compose.yml does); "+
+			"outside a container, other machines that can reach this host can open the dashboard\n", host)
+	}
 	log.Printf("Using service binding: %s\n", config.ServiceBindingFile)
 	if opts.TimeFrom != "" || opts.TimeTo != "" {
 		log.Printf("Dashboard range (UTC): from=%q to=%q\n", opts.TimeFrom, opts.TimeTo)
 	}
-	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+	if err := srv.Serve(ln); err != http.ErrServerClosed {
 		return fmt.Errorf("server error: %w", err)
 	}
 	return nil
@@ -111,8 +150,9 @@ func dashboardHandler(opts serverOptions) http.HandlerFunc {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		dashboardTmpl.Execute(w, struct {
 			serverOptions
-			RetentionDays int
-		}{opts, retentionDays})
+			RetentionDays   int
+			LargeRangeHours int
+		}{opts, retentionDays, int(largeRange.Hours())})
 	}
 }
 
@@ -131,6 +171,7 @@ func handleAPILogs(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	timeFrom = applyDefaultRange(timeFrom, timeTo, nowFunc())
 
 	client, err := clientFactory()
 	if err != nil {
@@ -161,6 +202,7 @@ func handleAPIExport(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	timeFrom = applyDefaultRange(timeFrom, timeTo, nowFunc())
 
 	client, err := clientFactory()
 	if err != nil {
@@ -335,7 +377,18 @@ const earliestUTC = new Date(Date.now() - retentionDays * 86400000).toISOString(
 document.getElementById('timeFrom').min = earliestUTC;
 document.getElementById('timeTo').min = earliestUTC;
 document.getElementById('retentionHint').textContent =
-  'Last ' + retentionDays + ' days only (from ' + earliestUTC.replace('T', ' ') + ' UTC)';
+  'Last ' + retentionDays + ' days only (from ' + earliestUTC.replace('T', ' ') + ' UTC) · empty From = 1 hour before To';
+
+// Busy subaccounts have more than 10,000 records per hour; ask before fetching days of data.
+const largeRangeHours = {{.LargeRangeHours}};
+function confirmLargeRange(from, to) {
+  if (!from) return true;
+  const end = to ? new Date(to + 'Z') : new Date();
+  const hours = (end - new Date(from + 'Z')) / 3600000;
+  if (hours <= largeRangeHours) return true;
+  return confirm('This range covers ' + (hours / 24).toFixed(1) + ' days. Busy subaccounts can have more than ' +
+    '10,000 records per hour, so this can take several minutes and use a lot of memory. Continue?');
+}
 
 // The From/To inputs hold UTC values, matching the CLI and the API.
 // datetime-local drops the seconds when they are :00, so add them back.
@@ -357,12 +410,13 @@ function fetchLast24h()   { setTimeRange(1440); fetchLogs(); }
 function fetchLast7d()    { setTimeRange(10080); fetchLogs(); }
 
 async function fetchLogs() {
+  const timeFrom = normalizeUTC(document.getElementById('timeFrom').value);
+  const timeTo = normalizeUTC(document.getElementById('timeTo').value);
+  if (!confirmLargeRange(timeFrom, timeTo)) return;
+
   const btn = document.getElementById('fetchBtn');
   btn.disabled = true;
   btn.textContent = 'Fetching...';
-
-  const timeFrom = normalizeUTC(document.getElementById('timeFrom').value);
-  const timeTo = normalizeUTC(document.getElementById('timeTo').value);
 
   let url = '/api/logs?';
   if (timeFrom) url += 'time_from=' + encodeURIComponent(timeFrom) + '&';
@@ -516,6 +570,7 @@ function sortTableBy(col) {
 function exportData(format) {
   const timeFrom = normalizeUTC(document.getElementById('timeFrom').value);
   const timeTo = normalizeUTC(document.getElementById('timeTo').value);
+  if (!confirmLargeRange(timeFrom, timeTo)) return;
   let url = '/api/logs/export?format=' + format;
   if (timeFrom) url += '&time_from=' + encodeURIComponent(timeFrom);
   if (timeTo) url += '&time_to=' + encodeURIComponent(timeTo);

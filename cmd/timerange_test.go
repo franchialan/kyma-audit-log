@@ -72,9 +72,17 @@ func TestPromptTimeRange(t *testing.T) {
 			},
 		},
 		{
-			name:               "enter keeps the defaults",
+			name:               "enter keeps the defaults: the last hour",
 			input:              "\n\n",
-			wantOutputContains: []string{"Fetching last 30 days → now (UTC)"},
+			wantFrom:           "2026-12-13T11:00:00",
+			wantOutputContains: []string{"Fetching 2026-12-13T11:00:00 → now (UTC)", "From [1 hour before To]: "},
+		},
+		{
+			name:               "only an end date: one hour before it",
+			input:              "\n2026-12-01T10:00:00\n",
+			wantFrom:           "2026-12-01T09:00:00",
+			wantTo:             "2026-12-01T10:00:00",
+			wantOutputContains: []string{"Fetching 2026-12-01T09:00:00 → 2026-12-01T10:00:00 (UTC)"},
 		},
 		{
 			name:               "only a start date",
@@ -210,8 +218,9 @@ func TestGet_NonInteractiveDoesNotPrompt(t *testing.T) {
 	if strings.Contains(stderr, "From [") {
 		t.Errorf("should not prompt without a terminal, got:\n%s", stderr)
 	}
-	if len(queries) != 1 || queries[0].Has("time_from") || queries[0].Has("time_to") {
-		t.Errorf("expected one call without time filters, got %v", queries)
+	// Without flags the range defaults to the last hour, not the API's 30 days.
+	if len(queries) != 1 || queries[0].Get("time_from") != "2026-12-13T11:00:00" || queries[0].Has("time_to") {
+		t.Errorf("expected one call for the last hour, got %v", queries)
 	}
 }
 
