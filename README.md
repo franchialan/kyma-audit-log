@@ -15,7 +15,13 @@ A CLI and web server to retrieve and browse audit logs from the [SAP Audit Log S
 
 ### 1. Create your service binding file
 
-Create a `servicebinding.json` file anywhere on your machine (e.g. `~/.config/auditlog/servicebinding.json`):
+Save your service binding as `~/.config/auditlog/servicebinding.json` (recommended — `auditlog` finds it automatically from any directory, so `-b` is optional):
+
+```bash
+mkdir -p ~/.config/auditlog
+# create ~/.config/auditlog/servicebinding.json with your values, then:
+chmod 600 ~/.config/auditlog/servicebinding.json
+```
 
 ```json
 {
@@ -42,15 +48,16 @@ cp servicebinding.example.json servicebinding.json
 brew tap franchialan/tap https://github.com/franchialan/homebrew-tap.git
 brew install franchialan/tap/auditlog
 
-# Point to your binding file (from any directory)
-auditlog get -b ~/.config/auditlog/servicebinding.json
-auditlog serve -b ~/.config/auditlog/servicebinding.json
+# Web UI in the background, like docker compose — open http://localhost:8080
+brew services start auditlog
+brew services stop auditlog
 
-# Or cd to the directory containing servicebinding.json
-cd ~/.config/auditlog
-auditlog get
+# Or in the terminal (asks for the date range)
+auditlog get -o report.html
 auditlog serve
 ```
+
+The binding file is found automatically, in this order: `-b <file>`, `$AUDITLOG_BINDING`, `./servicebinding.json`, then `~/.config/auditlog/servicebinding.json`.
 
 ##### Filtering by time range
 
@@ -91,11 +98,7 @@ auditlog serve -b $BINDING \
   --time-to   2026-11-13T23:59:59
 ```
 
-> **Tip:** Create a shell alias to avoid typing `-b` every time:
-> ```bash
-> echo 'alias auditlog="auditlog -b ~/.config/auditlog/servicebinding.json"' >> ~/.zshrc
-> source ~/.zshrc
-> ```
+> **Tip:** With the binding at `~/.config/auditlog/servicebinding.json`, `-b` can be dropped from every command above.
 
 #### Option B: Run locally with Go (from the repo)
 
@@ -346,7 +349,7 @@ When `--time-from` or `--time-to` is set, the dashboard opens with that range fi
 
 | Flag | Description | Default |
 |---|---|---|
-| `--bindingFile` / `-b` | Path to the service binding JSON file | `./servicebinding.json` |
+| `--bindingFile` / `-b` | Path to the service binding JSON file | `$AUDITLOG_BINDING`, then `./servicebinding.json`, then `~/.config/auditlog/servicebinding.json` |
 
 ---
 
@@ -402,17 +405,19 @@ brew tap franchialan/tap https://github.com/franchialan/homebrew-tap.git
 brew install franchialan/tap/auditlog
 ```
 
-After installing, the `auditlog` command is available globally. Point it to your binding file:
+After installing, the `auditlog` command is available globally. It finds `~/.config/auditlog/servicebinding.json` on its own, so no flags are needed:
 
 ```bash
-# Using -b flag
-auditlog get -b /path/to/servicebinding.json
-auditlog serve -b /path/to/servicebinding.json
+auditlog get -o report.html     # asks for the date range
+auditlog serve                  # web UI in this terminal
 
-# Or run from the directory containing servicebinding.json
-cd /path/to/dir-with-binding
-auditlog get
-auditlog serve
+# Web UI as a background service (starts again at login), logs in $(brew --prefix)/var/log/auditlog.log
+brew services start auditlog
+brew services info auditlog
+brew services stop auditlog
+
+# A binding file somewhere else
+auditlog get -b /path/to/servicebinding.json
 ```
 
 ### Option 2: make install

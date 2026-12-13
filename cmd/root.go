@@ -2,7 +2,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 
@@ -43,14 +42,15 @@ func newRootCmd() *cobra.Command {
 	You can use it to query and retrieve audit logs based on various criteria.`,
 	}
 	rootCmd.SetVersionTemplate(fmt.Sprintf("auditlog %s (commit: %s, built: %s)\n", appVersion, appCommit, appDate))
-	rootCmd.PersistentFlags().StringVarP(&config.ServiceBindingFile, "bindingFile", "b", "./servicebinding.json", "Path to the service binding file")
+	rootCmd.PersistentFlags().StringVarP(&config.ServiceBindingFile, "bindingFile", "b", "",
+		"Path to the service binding file (default: $AUDITLOG_BINDING, ./servicebinding.json, then ~/.config/auditlog/servicebinding.json)")
 
 	// Load the service binding file before executing any subcommand.
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 		if cmd.Name() == "version" {
 			return nil
 		}
-		return readServiceBinding()
+		return readServiceBinding(cmd.Flags().Changed("bindingFile"))
 	}
 
 	rootCmd.AddCommand(newGetCmd())
@@ -64,17 +64,4 @@ func Execute() {
 	if err != nil {
 		os.Exit(1)
 	}
-}
-
-// readServiceBinding reads and parses the JSON service binding file into the global config.
-func readServiceBinding() error {
-	data, err := os.ReadFile(config.ServiceBindingFile)
-	if err != nil {
-		return err
-	}
-
-	if err := json.Unmarshal(data, &config.serviceBinding); err != nil {
-		return err
-	}
-	return err
 }

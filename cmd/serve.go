@@ -81,6 +81,7 @@ func runServer(port int, opts serverOptions) error {
 	}()
 
 	log.Printf("Audit Log Viewer running at http://localhost%s\n", addr)
+	log.Printf("Using service binding: %s\n", config.ServiceBindingFile)
 	if opts.TimeFrom != "" || opts.TimeTo != "" {
 		log.Printf("Dashboard range (UTC): from=%q to=%q\n", opts.TimeFrom, opts.TimeTo)
 	}
