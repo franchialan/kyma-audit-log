@@ -36,38 +36,53 @@ func newGetCmd() *cobra.Command {
 		Short: "Get audit log data",
 		Long: `Retrieve audit log records from the SAP Audit Log Service v2 API.
 
-If no time filter is provided the API returns the last 30 days of logs.
-Times must be in UTC using the format: 2006-01-02T15:04:05
+Times are in UTC using the format: 2006-01-02T15:04:05
+Logs can be retrieved for the last 90 days only.
+
+When --time-from and --time-to are both omitted and the command runs in a
+terminal, it asks for the range interactively (dates like 2026-11-10 are
+accepted there). Press Enter to keep the API default: the last 30 days.
+In scripts (no terminal) it uses the default without asking.
 
 Use --output to export all records to a file. The format is auto-detected
 from the file extension (.json, .csv, .html) or can be set with --format.
 
 Example:
-  auditlog get --time-from 2024-01-01T00:00:00 --time-to 2024-01-31T23:59:59
-  auditlog get -o logs.json
-  auditlog get -o logs.csv
   auditlog get -o report.html
+  auditlog get --time-from 2026-11-10T00:00:00 --time-to 2026-11-11T23:59:59 -o report.html
+  auditlog get -o logs.csv
   auditlog get -o report --format html`,
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if timeFrom == "" && timeTo == "" && isInteractive() {
+				var err error
+				timeFrom, timeTo, err = promptTimeRange(cmd.InOrStdin(), cmd.ErrOrStderr(), nowFunc())
+				if err != nil {
+					return err
+				}
+			}
+			if err := validateTimeRange(timeFrom, timeTo, nowFunc()); err != nil {
+				return err
+			}
+
 			client, err := newClient()
 			if err != nil {
-				fmt.Println("Error creating OAuth2 client:", err)
-				return
+				return fmt.Errorf("creating OAuth2 client: %w", err)
 			}
 
 			if outputFile != "" {
 				if err := fetchAndExport(client, timeFrom, timeTo, outputFile, format); err != nil {
-					fmt.Println("Error exporting audit logs:", err)
+					return fmt.Errorf("exporting audit logs: %w", err)
 				}
-			} else {
-				if err := fetchAllPages(client, timeFrom, timeTo); err != nil {
-					fmt.Println("Error fetching audit logs:", err)
-				}
+				return nil
 			}
+			if err := fetchAllPages(client, timeFrom, timeTo); err != nil {
+				return fmt.Errorf("fetching audit logs: %w", err)
+			}
+			return nil
 		},
 	}
 
-	cmd.Flags().StringVar(&timeFrom, "time-from", "", "Start of time range in UTC (format: 2006-01-02T15:04:05)")
+	cmd.Flags().StringVar(&timeFrom, "time-from", "", "Start of time range in UTC, within the last 90 days (format: 2006-01-02T15:04:05)")
 	cmd.Flags().StringVar(&timeTo, "time-to", "", "End of time range in UTC (format: 2006-01-02T15:04:05)")
 	cmd.Flags().StringVarP(&outputFile, "output", "o", "", "Export records to a file (supports .json, .csv, .html)")
 	cmd.Flags().StringVarP(&format, "format", "f", "", "Output format: json, csv, or html (auto-detected from file extension)")

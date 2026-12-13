@@ -5,9 +5,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateTimeRange(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC) // earliest allowed: 2026-09-14T12:00:00
 	tests := []struct {
 		name     string
 		from, to string
@@ -18,6 +20,9 @@ func TestValidateTimeRange(t *testing.T) {
 		{name: "only to", to: "2026-11-13T23:59:59"},
 		{name: "valid range", from: "2026-11-12T00:00:00", to: "2026-11-13T23:59:59"},
 		{name: "same instant", from: "2026-11-12T00:00:00", to: "2026-11-12T00:00:00"},
+		{name: "exactly 90 days back", from: "2026-09-14T12:00:00"},
+		{name: "one second past the limit", from: "2026-09-14T11:59:59", wantErr: "older than the 90-day retention limit"},
+		{name: "to older than the limit", to: "2026-08-01T00:00:00", wantErr: "--time-to 2026-08-01T00:00:00 is older than"},
 		{name: "date only", from: "2026-11-12", wantErr: "invalid --time-from"},
 		{name: "with timezone suffix", to: "2026-11-13T23:59:59Z", wantErr: "invalid --time-to"},
 		{name: "impossible date", from: "2026-02-30T00:00:00", wantErr: "invalid --time-from"},
@@ -26,7 +31,7 @@ func TestValidateTimeRange(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateTimeRange(tt.from, tt.to)
+			err := validateTimeRange(tt.from, tt.to, now)
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)

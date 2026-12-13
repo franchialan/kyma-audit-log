@@ -54,7 +54,7 @@ auditlog serve
 
 ##### Filtering by time range
 
-Use `--time-from` and `--time-to`. Times are **UTC**, format `YYYY-MM-DDTHH:MM:SS`. Without them, the API returns the last 30 days.
+Use `--time-from` and `--time-to`. Times are **UTC**, format `YYYY-MM-DDTHH:MM:SS`. Logs can be retrieved for the **last 90 days** only; older dates are rejected with an error. Without the flags, `auditlog get` asks for the range when run in a terminal (see [Interactive time range](#interactive-time-range)), and uses the API default of the last 30 days in scripts.
 
 ```bash
 BINDING=~/.config/auditlog/servicebinding.json
@@ -130,6 +130,24 @@ docker run -p 8080:8080 \
 
 - [Go 1.21+](https://go.dev/dl/) installed
 - A `servicebinding.json` file (see above)
+
+### Interactive time range
+
+Run `auditlog get` in a terminal without `--time-from` / `--time-to` and it asks for the range. It shows the earliest date you can still retrieve (logs are kept for **90 days**), accepts `YYYY-MM-DD` (a whole day) or `YYYY-MM-DDTHH:MM:SS`, and asks again when an answer is invalid. Press Enter to keep the default (last 30 days, until now).
+
+```text
+$ auditlog get -b ~/.config/auditlog/servicebinding.json -o report.html
+Audit logs are retained for 90 days (earliest: 2026-09-14T18:56:24 UTC).
+Enter the range in UTC as YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS. Press Enter for the default.
+From [last 30 days]: 2026-08-01
+  ✗ From 2026-08-01T00:00:00 is older than the 90-day retention limit (earliest allowed: 2026-09-14T18:56:24 UTC)
+From [last 30 days]: 2026-11-10
+To   [now]: 2026-11-11
+Fetching 2026-11-10T00:00:00 → 2026-11-11T23:59:59 (UTC)
+Exported 192 records to report.html (html)
+```
+
+When the flags are given, or when the command does not run in a terminal (scripts, cron, CI), it never asks.
 
 ### CLI Examples
 
@@ -282,7 +300,7 @@ Fetch audit log records from the API.
 
 | Flag | Description | Default |
 |---|---|---|
-| `--time-from` | Start of the time range (UTC, format: `2006-01-02T15:04:05`) | Service default (30 days back) |
+| `--time-from` | Start of the time range (UTC, format: `2006-01-02T15:04:05`), within the last 90 days | Asked in a terminal; otherwise service default (30 days back) |
 | `--time-to` | End of the time range (UTC) | Service default (now) |
 | `--output` / `-o` | Export records to a file (.json, .csv, .html) | _(stdout)_ |
 | `--format` / `-f` | Output format: `json`, `csv`, or `html` | Auto-detected from extension |
@@ -442,6 +460,7 @@ auditlog v1.0.0 (commit: d243ae7, built: 2026-12-13T17:31:18Z)
 
 ## Notes
 
+- Logs can be retrieved for the last 90 days. Older dates are rejected by `get`, `serve`, and the dashboard instead of silently returning no records.
 - The service returns up to 500 records per page. The tool follows pagination automatically so you always get the full result.
 - Logs are not immediately available after an event occurs — there may be a short delay before they appear.
 - The API rate limit is 4–8 requests per second, depending on your region. For large time ranges, this is handled transparently.

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHandleDashboard(t *testing.T) {
@@ -62,6 +63,11 @@ func TestHandleAPILogs(t *testing.T) {
 	origFactory := clientFactory
 	clientFactory = func() (*http.Client, error) { return apiServer.Client(), nil }
 	defer func() { clientFactory = origFactory }()
+
+	// The query below uses January 2024; keep it inside the 90-day window.
+	origNow := nowFunc
+	nowFunc = func() time.Time { return time.Date(2024, 2, 15, 0, 0, 0, 0, time.UTC) }
+	defer func() { nowFunc = origNow }()
 
 	mux := newServeMux(serverOptions{})
 	req := httptest.NewRequest(http.MethodGet, "/api/logs?time_from=2024-01-01T00:00:00&time_to=2024-01-31T23:59:59", nil)

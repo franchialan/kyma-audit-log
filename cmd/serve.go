@@ -23,9 +23,6 @@ type serverOptions struct {
 	TimeTo   string
 }
 
-// timeLayout is the UTC timestamp format accepted by the Audit Log API.
-const timeLayout = "2006-01-02T15:04:05"
-
 func newServeCmd() *cobra.Command {
 	var port int
 	var opts serverOptions
@@ -41,13 +38,14 @@ an interactive dashboard at the root URL. All times are in UTC.
 
 Use --time-from and --time-to to open the dashboard with that range
 pre-filled and loaded. The range can still be changed in the browser.
+Logs can be retrieved for the last 90 days.
 
 Example:
   auditlog serve
   auditlog serve --port 8080
   auditlog serve --time-from 2026-11-12T00:00:00 --time-to 2026-11-13T23:59:59`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := validateTimeRange(opts.TimeFrom, opts.TimeTo); err != nil {
+			if err := validateTimeRange(opts.TimeFrom, opts.TimeTo, nowFunc()); err != nil {
 				return err
 			}
 			return runServer(port, opts)
@@ -58,26 +56,6 @@ Example:
 	cmd.Flags().StringVar(&opts.TimeFrom, "time-from", "", "Pre-fill the dashboard start time in UTC (format: 2006-01-02T15:04:05)")
 	cmd.Flags().StringVar(&opts.TimeTo, "time-to", "", "Pre-fill the dashboard end time in UTC (format: 2006-01-02T15:04:05)")
 	return cmd
-}
-
-// validateTimeRange checks that the optional UTC bounds are well-formed and ordered.
-func validateTimeRange(from, to string) error {
-	var fromT, toT time.Time
-	var err error
-	if from != "" {
-		if fromT, err = time.Parse(timeLayout, from); err != nil {
-			return fmt.Errorf("invalid --time-from %q: expected UTC format %s", from, timeLayout)
-		}
-	}
-	if to != "" {
-		if toT, err = time.Parse(timeLayout, to); err != nil {
-			return fmt.Errorf("invalid --time-to %q: expected UTC format %s", to, timeLayout)
-		}
-	}
-	if from != "" && to != "" && fromT.After(toT) {
-		return fmt.Errorf("--time-from (%s) must not be after --time-to (%s)", from, to)
-	}
-	return nil
 }
 
 func runServer(port int, opts serverOptions) error {
@@ -130,7 +108,10 @@ func dashboardHandler(opts serverOptions) http.HandlerFunc {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		dashboardTmpl.Execute(w, opts)
+		dashboardTmpl.Execute(w, struct {
+			serverOptions
+			RetentionDays int
+		}{opts, retentionDays})
 	}
 }
 
@@ -145,6 +126,10 @@ var clientFactory = func() (*http.Client, error) {
 func handleAPILogs(w http.ResponseWriter, r *http.Request) {
 	timeFrom := r.URL.Query().Get("time_from")
 	timeTo := r.URL.Query().Get("time_to")
+	if err := validateTimeRange(timeFrom, timeTo, nowFunc()); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	client, err := clientFactory()
 	if err != nil {
@@ -170,6 +155,10 @@ func handleAPIExport(w http.ResponseWriter, r *http.Request) {
 	format := strings.ToLower(r.URL.Query().Get("format"))
 	if format == "" {
 		format = "json"
+	}
+	if err := validateTimeRange(timeFrom, timeTo, nowFunc()); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	client, err := clientFactory()
@@ -299,6 +288,7 @@ const dashboardTemplate = `<!DOCTYPE html>
   <input type="datetime-local" id="timeFrom" step="1">
   <label>To (UTC):</label>
   <input type="datetime-local" id="timeTo" step="1">
+  <span id="retentionHint" style="font-size:12px;color:#718096;"></span>
   <button class="btn-primary" id="fetchBtn" onclick="fetchLogs()">Fetch Logs</button>
   <button class="btn-secondary" onclick="fetchLast15Min()">Last 15 min</button>
   <button class="btn-secondary" onclick="fetchLastHour()">Last hour</button>
@@ -337,6 +327,14 @@ let sortCol = -1, sortAsc = true;
 
 // Range passed via "auditlog serve --time-from/--time-to" (UTC, may be empty).
 const initialRange = { from: {{.TimeFrom}}, to: {{.TimeTo}} };
+
+// Logs older than the retention window cannot be retrieved.
+const retentionDays = {{.RetentionDays}};
+const earliestUTC = new Date(Date.now() - retentionDays * 86400000).toISOString().slice(0, 19);
+document.getElementById('timeFrom').min = earliestUTC;
+document.getElementById('timeTo').min = earliestUTC;
+document.getElementById('retentionHint').textContent =
+  'Last ' + retentionDays + ' days only (from ' + earliestUTC.replace('T', ' ') + ' UTC)';
 
 // The From/To inputs hold UTC values, matching the CLI and the API.
 // datetime-local drops the seconds when they are :00, so add them back.
