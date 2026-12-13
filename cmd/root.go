@@ -36,6 +36,8 @@ func newRootCmd() *cobra.Command {
 		Use:     "auditlog",
 		Short:   "Access audit logs from SAP Audit Log Service v2",
 		Version: appVersion,
+		// Runtime errors (e.g. missing binding file) should not dump the help text.
+		SilenceUsage: true,
 		Long: `This CLI tool helps you to access
 	audit logs from SAP Audit Log Service v2.
 	You can use it to query and retrieve audit logs based on various criteria.`,
