@@ -25,12 +25,16 @@ type serverOptions struct {
 	// TimeFrom and TimeTo pre-fill the dashboard range (UTC, 2006-01-02T15:04:05).
 	TimeFrom string
 	TimeTo   string
+	// DB serves the dashboard from Postgres instead of reading the API on demand.
+	DB *dbHandlers
 }
 
 func newServeCmd() *cobra.Command {
 	var port int
 	var host string
 	var opts serverOptions
+	var syncCfg syncConfig
+	var withSync bool
 
 	cmd := &cobra.Command{
 		Use:   "serve",
@@ -49,17 +53,51 @@ Use --time-from and --time-to to open the dashboard with that range
 pre-filled and loaded. The range can still be changed in the browser.
 Logs can be retrieved for the last 90 days.
 
+With --db-url (or $AUDITLOG_DB_URL) the dashboard reads from a Postgres
+database kept up to date by "auditlog sync": any range in the database pages,
+filters, and counts instantly, without the 20,000-record limit. Add --sync to
+run the sync in the same process instead of a separate "auditlog sync".
+
 Example:
   auditlog serve
   auditlog serve --port 8081
-  auditlog serve --time-from 2026-11-12T00:00:00 --time-to 2026-11-13T23:59:59`,
+  auditlog serve --time-from 2026-11-12T00:00:00 --time-to 2026-11-13T23:59:59
+  auditlog serve --db-url postgres://auditlog:secret@localhost:5432/auditlog --sync`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := validateTimeRange(opts.TimeFrom, opts.TimeTo, nowFunc()); err != nil {
 				return err
 			}
+			if syncCfg.DBURL == "" {
+				if withSync {
+					return fmt.Errorf("--sync needs a database: pass --db-url or set AUDITLOG_DB_URL")
+				}
+				return runServer(host, port, opts)
+			}
+			if err := syncCfg.validate(); err != nil {
+				return err
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			defer stop()
+			st, err := openStore(ctx, syncCfg.DBURL)
+			if err != nil {
+				return err
+			}
+			defer st.close()
+			opts.DB = &dbHandlers{store: st, retentionDays: syncCfg.RetentionDays}
+			if withSync {
+				client, err := clientFactory()
+				if err != nil {
+					return fmt.Errorf("creating OAuth2 client: %w", err)
+				}
+				opts.DB.sync = newSyncer(syncCfg, st, client)
+				go opts.DB.sync.loop(ctx)
+				log.Printf("sync: keeping %d day(s) of audit logs, checking every %s", syncCfg.RetentionDays, syncCfg.Interval)
+			}
 			return runServer(host, port, opts)
 		},
 	}
+	registerSyncFlags(cmd, &syncCfg)
+	cmd.Flags().BoolVar(&withSync, "sync", envBool("AUDITLOG_SYNC"), "Keep the database up to date from this process (needs --db-url; default: $AUDITLOG_SYNC)")
 
 	cmd.Flags().IntVarP(&port, "port", "p", 8080, "Port to listen on")
 	cmd.Flags().StringVar(&host, "host", "127.0.0.1", "Address to listen on (0.0.0.0 exposes the dashboard to other machines)")
@@ -123,6 +161,9 @@ func runServer(host string, port int, opts serverOptions) error {
 			"outside a container, other machines that can reach this host can open the dashboard\n", host)
 	}
 	log.Printf("Using service binding: %s\n", config.ServiceBindingFile)
+	if opts.DB != nil {
+		log.Printf("Dashboard reads from the database (%d-day retention)\n", opts.DB.retentionDays)
+	}
 	if opts.TimeFrom != "" || opts.TimeTo != "" {
 		log.Printf("Dashboard range (UTC): from=%q to=%q\n", opts.TimeFrom, opts.TimeTo)
 	}
@@ -138,6 +179,9 @@ func newServeMux(opts serverOptions) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", dashboardHandler(opts))
 	mux.HandleFunc("/api/logs", handleAPILogs)
+	if opts.DB != nil {
+		opts.DB.register(mux)
+	}
 	mux.HandleFunc("/api/scan", handleScanStart)
 	mux.HandleFunc("/api/scan/poll", handleScanPoll)
 	mux.HandleFunc("/api/logs/export", handleAPIExport)
@@ -153,10 +197,11 @@ func dashboardHandler(opts serverOptions) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		dashboardTmpl.Execute(w, struct {
-			serverOptions
-			RetentionDays   int
-			LargeRangeHours int
-		}{opts, retentionDays, int(largeRange.Hours())})
+			TimeFrom, TimeTo string
+			RetentionDays    int
+			LargeRangeHours  int
+			DBMode           bool
+		}{opts.TimeFrom, opts.TimeTo, retentionDays, int(largeRange.Hours()), opts.DB != nil})
 	}
 }
 
@@ -403,6 +448,10 @@ const dashboardTemplate = `<!DOCTYPE html>
     <option value="">All namespaces</option>
   </select>
   <div class="stats" id="stats"></div>
+  <span id="pager" style="display:none">
+    <button class="btn-secondary" id="prevPage" onclick="dbPage(-1)">‹ Newer</button>
+    <button class="btn-secondary" id="nextPage" onclick="dbPage(1)">Older ›</button>
+  </span>
 </div>
 
 <div class="container">
@@ -442,6 +491,12 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // Range passed via "auditlog serve --time-from/--time-to" (UTC, may be empty).
 const initialRange = { from: {{.TimeFrom}}, to: {{.TimeTo}} };
 
+// In database mode ("auditlog serve --db-url") filters, sorting, and pages are
+// queries to the server, so there is no record limit and no background scan.
+const DB_MODE = {{.DBMode}};
+const DB_SORT_KEYS = ['time', 'category', 'namespace', 'username', 'tenant', 'message_uuid', null];
+let db = { offset: 0, limit: 200, total: 0, sort: 'time', asc: false, categories: new Map(), timer: null, seq: 0 };
+
 // Logs older than the retention window cannot be retrieved.
 const retentionDays = {{.RetentionDays}};
 const earliestUTC = new Date(Date.now() - retentionDays * 86400000).toISOString().slice(0, 19);
@@ -453,6 +508,7 @@ document.getElementById('retentionHint').textContent =
 // Busy subaccounts have more than 10,000 records per hour; ask before fetching days of data.
 const largeRangeHours = {{.LargeRangeHours}};
 function confirmLargeRange(from, to) {
+  if (DB_MODE) return true; // queries on the database are cheap
   if (!from) return true;
   const end = to ? new Date(to + 'Z') : new Date();
   const hours = (end - new Date(from + 'Z')) / 3600000;
@@ -481,6 +537,10 @@ function fetchLast24h()   { setTimeRange(1440); fetchLogs(); }
 function fetchLast7d()    { setTimeRange(10080); fetchLogs(); }
 
 async function fetchLogs() {
+  if (DB_MODE) {
+    db.offset = 0;
+    return dbLoad();
+  }
   const timeFrom = normalizeUTC(document.getElementById('timeFrom').value);
   const timeTo = normalizeUTC(document.getElementById('timeTo').value);
   if (!confirmLargeRange(timeFrom, timeTo)) return;
@@ -639,11 +699,13 @@ function updateNamespaceOptions() {
 function updateCategoryOptions() {
   const select = document.getElementById('categoryFilter');
   const selected = select.value;
-  const cats = [...new Set(allRecords.map(r => r.category))].sort();
+  const cats = DB_MODE ? [...db.categories.keys()].sort() : [...new Set(allRecords.map(r => r.category))].sort();
+  if (selected && !cats.includes(selected)) cats.push(selected);
   select.innerHTML = '<option value="">All categories</option>';
   cats.forEach(c => {
     const opt = document.createElement('option');
-    opt.value = c; opt.textContent = c;
+    opt.value = c;
+    opt.textContent = DB_MODE ? c + ' (' + (db.categories.get(c) || 0).toLocaleString('en-US') + ')' : c;
     select.appendChild(opt);
   });
   select.value = selected;
@@ -707,6 +769,7 @@ function sortValue(r, col) {
 function applyView() {
   const body = document.getElementById('logBody');
   if (!body) return;
+  if (DB_MODE) return renderDbPage(body);
   const search = document.getElementById('search').value.toLowerCase();
   const category = document.getElementById('categoryFilter').value;
   const namespace = document.getElementById('namespaceFilter').value;
@@ -774,12 +837,29 @@ function showMsg(idx) {
 }
 
 function filterTable() {
+  if (DB_MODE) {
+    // Typing in the search box queries the server once the user pauses.
+    clearTimeout(db.timer);
+    db.timer = setTimeout(() => { db.offset = 0; dbLoad(); }, 300);
+    return;
+  }
   applyView();
 }
 
 function sortTableBy(col) {
   const table = document.getElementById('logTable');
   if (!table) return;
+  if (DB_MODE) {
+    const key = DB_SORT_KEYS[col];
+    if (!key) return;
+    if (db.sort === key) db.asc = !db.asc; else { db.sort = key; db.asc = key !== 'time'; }
+    table.querySelectorAll('th').forEach((th, i) => {
+      th.classList.remove('sorted-asc', 'sorted-desc');
+      if (i === col) th.classList.add(db.asc ? 'sorted-asc' : 'sorted-desc');
+    });
+    db.offset = 0;
+    return dbLoad();
+  }
 
   if (sortCol === col) { sortAsc = !sortAsc; } else { sortCol = col; sortAsc = true; }
 
@@ -792,6 +872,10 @@ function sortTableBy(col) {
 }
 
 function exportData(format) {
+  if (DB_MODE) {
+    window.location.href = '/api/db/export?format=' + format + '&' + dbParams().toString();
+    return;
+  }
   const timeFrom = normalizeUTC(document.getElementById('timeFrom').value);
   const timeTo = normalizeUTC(document.getElementById('timeTo').value);
   if (!confirmLargeRange(timeFrom, timeTo)) return;
@@ -809,6 +893,136 @@ document.addEventListener('keydown', e => {
 
 if (initialRange.from) document.getElementById('timeFrom').value = initialRange.from;
 if (initialRange.to) document.getElementById('timeTo').value = initialRange.to;
+// --- database mode ---
+
+function dbParams() {
+  const p = new URLSearchParams();
+  const from = normalizeUTC(document.getElementById('timeFrom').value);
+  const to = normalizeUTC(document.getElementById('timeTo').value);
+  if (from) p.set('time_from', from);
+  if (to) p.set('time_to', to);
+  const namespace = document.getElementById('namespaceFilter').value;
+  if (namespace) p.set('namespace', namespace);
+  const category = document.getElementById('categoryFilter').value;
+  if (category) p.set('category', category);
+  const search = document.getElementById('search').value.trim();
+  if (search) p.set('q', search);
+  return p;
+}
+
+// dbLoad fetches one page and the namespace/category counts for the current filters.
+async function dbLoad() {
+  const seq = ++db.seq;
+  const p = dbParams();
+  const page = new URLSearchParams(p);
+  page.set('sort', db.sort);
+  page.set('order', db.asc ? 'asc' : 'desc');
+  page.set('limit', db.limit);
+  page.set('offset', db.offset);
+  if (!tableBuilt) {
+    document.getElementById('tableArea').innerHTML = '<div class="loading"><span class="spinner"></span>Querying the database...</div>';
+  }
+  try {
+    const [qr, fr] = await Promise.all([fetch('/api/db/query?' + page), fetch('/api/db/facets?' + p)]);
+    const result = await qr.json(), facets = await fr.json();
+    if (!qr.ok) throw new Error(result.error || 'Query failed');
+    if (!fr.ok) throw new Error(facets.error || 'Query failed');
+    if (seq !== db.seq) return; // a newer query was started
+    allRecords = result.records || [];
+    db.total = result.total;
+    namespaceCounts = new Map(Object.entries(facets.namespaces || {}));
+    db.categories = new Map(Object.entries(facets.categories || {}));
+    fetchedNamespace = '';
+    showMissing(result.missing || []);
+    if (!tableBuilt) {
+      document.getElementById('search').placeholder = 'Search user, namespace, verb, resource, path, status...';
+      renderTable();
+      if (!tableBuilt) { // no records yet: keep the filters usable
+        document.getElementById('toolbar').style.display = 'flex';
+        updateCategoryOptions();
+        updateNamespaceOptions();
+        document.getElementById('tableArea').innerHTML = '<div class="empty">No records match these filters in the selected time range.</div>';
+      }
+    } else {
+      updateCategoryOptions();
+      updateNamespaceOptions();
+      applyView();
+    }
+  } catch (e) {
+    document.getElementById('tableArea').innerHTML = '<div class="empty" style="color:#c53030">Error: ' + esc(e.message) + '</div>';
+    tableBuilt = false;
+  }
+}
+
+function dbPage(delta) {
+  const next = db.offset + delta * db.limit;
+  if (next < 0 || next >= db.total) return;
+  db.offset = next;
+  return dbLoad();
+}
+
+function renderDbPage(body) {
+  let html = '';
+  allRecords.forEach((r, idx) => {
+    html += '<tr data-idx="' + idx + '">';
+    html += '<td style="white-space:nowrap">' + esc(r.time) + '</td>';
+    html += '<td><span class="badge ' + categoryClass(r.category) + '">' + esc(r.category) + '</span></td>';
+    html += r.namespace ? '<td>' + esc(r.namespace) + '</td>' : '<td style="color:#a0aec0">—</td>';
+    html += '<td class="user-cell" title="' + escAttr(r.user) + '">' + esc(extractUsername(r.user)) + '</td>';
+    html += '<td>' + esc(r.tenant) + '</td>';
+    html += '<td style="font-family:monospace;font-size:11px">' + esc(r.message_uuid) + '</td>';
+    html += '<td class="msg-cell" onclick="showMsg(' + idx + ')" title="Click to expand">📋 View details</td>';
+    html += '</tr>';
+  });
+  body.innerHTML = html;
+  const fmt = n => n.toLocaleString('en-US');
+  const first = db.total ? db.offset + 1 : 0, last = db.offset + allRecords.length;
+  document.getElementById('stats').textContent = 'Showing ' + fmt(first) + '–' + fmt(last) + ' of ' + fmt(db.total) + ' records';
+  document.getElementById('pager').style.display = db.total > db.limit ? 'inline' : 'none';
+  document.getElementById('prevPage').disabled = db.offset === 0;
+  document.getElementById('nextPage').disabled = last >= db.total;
+}
+
+// showMissing warns when part of the range isn't in the database yet.
+function showMissing(missing) {
+  const banner = document.getElementById('truncatedBanner');
+  if (!missing.length) {
+    banner.style.display = 'none';
+    banner.textContent = '';
+    return;
+  }
+  const fmt = t => t.slice(0, 16).replace('T', ' ');
+  banner.textContent = 'Part of this range is not in the database yet: ' +
+    missing.map(m => fmt(m.from) + ' → ' + fmt(m.to)).join(', ') + ' UTC. ' +
+    'Records there are not shown: the initial load may still be running, or the range is older than the ' +
+    'database retention. Newer days are loaded first.';
+  banner.style.display = 'block';
+}
+
+// dbStatusLoop shows the database size and the sync progress.
+async function dbStatusLoop() {
+  const el = document.getElementById('scanProgress');
+  for (;;) {
+    try {
+      const st = await (await fetch('/api/db/status')).json();
+      const d = st.database || {}, s = st.sync;
+      const fmt = n => (n || 0).toLocaleString('en-US');
+      const span = d.earliest ? ' from ' + d.earliest.slice(0, 16).replace('T', ' ') + ' to ' + d.latest.slice(0, 16).replace('T', ' ') + ' UTC' : '';
+      let text = 'Database: ' + fmt(d.records) + ' records' + span + ' · keeps ' + st.retentionDays + ' days';
+      if (s && s.running && s.chunksTotal > 1) text += ' · loading ' + s.chunksDone + '/' + s.chunksTotal + ' days (' + fmt(s.inserted) + ' new records)';
+      else if (s && s.running) text += ' · syncing new records…';
+      if (s && s.lastError) text += ' · last sync error: ' + s.lastError;
+      el.textContent = text;
+      el.style.display = 'block';
+    } catch (e) { /* keep the last status */ }
+    await sleep(15000);
+  }
+}
+
+if (DB_MODE) {
+  dbStatusLoop();
+  if (!initialRange.from && !initialRange.to) fetchLogs();
+}
 if (initialRange.from || initialRange.to) fetchLogs();
 </script>
 </body>

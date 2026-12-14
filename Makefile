@@ -9,7 +9,7 @@ DOCKER_TAG   := $(VERSION)
 
 INSTALL_PATH := /usr/local/bin
 
-.PHONY: help build run serve test lint clean docker-build docker-run docker-get docker-export compose-up compose-down compose-logs install uninstall release
+.PHONY: help build run serve test lint clean docker-build docker-run docker-get docker-export compose-up compose-down compose-reset compose-logs install uninstall release
 
 ## —— Help ——————————————————————————————————————————————————————
 help: ## Show this help
@@ -67,8 +67,11 @@ compose-up: ## Build and start the web UI with docker compose (http://localhost:
 	VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_DATE=$(BUILD_DATE) docker compose up -d --build
 	@echo "✅ Audit Log Viewer at http://localhost:$${AUDITLOG_PORT:-8080}"
 
-compose-down: ## Stop and remove the docker compose service
+compose-down: ## Stop and remove the docker compose services (keeps the database volume)
 	docker compose down
+
+compose-reset: ## Stop the services and delete the local audit log database
+	docker compose down --volumes
 
 compose-logs: ## Follow the docker compose service logs
 	docker compose logs -f

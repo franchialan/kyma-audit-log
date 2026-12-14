@@ -79,34 +79,53 @@ func exportCSV(records []json.RawMessage, outputFile string) error {
 // writeCSVRecords writes records as standard CSV (RFC 4180) with a header row.
 // Used by both "auditlog get -o file.csv" and the dashboard download.
 func writeCSVRecords(out io.Writer, records []json.RawMessage) error {
-	w := csv.NewWriter(out)
+	cw, err := newCSVRecordWriter(out)
+	if err != nil {
+		return err
+	}
+	for _, raw := range records {
+		if err := cw.write(raw); err != nil {
+			return err
+		}
+	}
+	return cw.close()
+}
 
+// csvRecordWriter writes records one at a time, for streamed downloads.
+type csvRecordWriter struct{ w *csv.Writer }
+
+func newCSVRecordWriter(out io.Writer) (*csvRecordWriter, error) {
+	w := csv.NewWriter(out)
 	headers := []string{
 		"message_uuid", "time", "tenant", "org_id", "space_id",
 		"app_or_service_id", "als_service_id", "user", "category",
 		"namespace", "format_version", "message",
 	}
 	if err := w.Write(headers); err != nil {
-		return fmt.Errorf("writing CSV headers: %w", err)
+		return nil, fmt.Errorf("writing CSV headers: %w", err)
 	}
+	return &csvRecordWriter{w: w}, nil
+}
 
-	for _, raw := range records {
-		var r auditRecord
-		if err := json.Unmarshal(raw, &r); err != nil {
-			return fmt.Errorf("parsing record: %w", err)
-		}
-		row := []string{
-			r.MessageUUID, r.Time, r.Tenant, r.OrgID, r.SpaceID,
-			r.AppOrServiceID, r.AlsServiceID, r.User, r.Category,
-			messageNamespace(r.Message), r.FormatVersion, r.Message,
-		}
-		if err := w.Write(row); err != nil {
-			return fmt.Errorf("writing CSV row: %w", err)
-		}
+func (c *csvRecordWriter) write(raw json.RawMessage) error {
+	var r auditRecord
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return fmt.Errorf("parsing record: %w", err)
 	}
+	row := []string{
+		r.MessageUUID, r.Time, r.Tenant, r.OrgID, r.SpaceID,
+		r.AppOrServiceID, r.AlsServiceID, r.User, r.Category,
+		messageNamespace(r.Message), r.FormatVersion, r.Message,
+	}
+	if err := c.w.Write(row); err != nil {
+		return fmt.Errorf("writing CSV row: %w", err)
+	}
+	return nil
+}
 
-	w.Flush()
-	if err := w.Error(); err != nil {
+func (c *csvRecordWriter) close() error {
+	c.w.Flush()
+	if err := c.w.Error(); err != nil {
 		return fmt.Errorf("writing CSV: %w", err)
 	}
 	return nil

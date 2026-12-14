@@ -1,0 +1,58 @@
+# Keeps 90 days of audit logs in Postgres. Exactly one replica: two syncs would
+# read the same days and compete for the API rate limit.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auditlog-sync
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: auditlog-sync
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: auditlog-sync
+        auditlog/db-client: "true"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sync
+          image: auditlog
+          args: ["sync"]
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: auditlog-db
+                  key: password
+            - name: AUDITLOG_DB_URL
+              value: postgres://auditlog:$(DB_PASSWORD)@postgres:5432/auditlog?sslmode=disable
+            - name: AUDITLOG_RETENTION_DAYS
+              value: "90"
+          volumeMounts:
+            - name: binding
+              mountPath: /home/appuser/servicebinding.json
+              subPath: servicebinding.json
+              readOnly: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: binding
+          secret:
+            secretName: auditlog-binding

@@ -1,0 +1,17 @@
+# Only the auditlog pods may reach Postgres.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-clients
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: auditlog-postgres
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              auditlog/db-client: "true"
+      ports:
+        - port: 5432

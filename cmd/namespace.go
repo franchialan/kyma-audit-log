@@ -30,29 +30,7 @@ func recordNamespace(raw json.RawMessage) string {
 
 // messageNamespace extracts the namespace from a record's message field.
 func messageNamespace(message string) string {
-	var msg struct {
-		Object struct {
-			ID struct {
-				ObjectRef  string `json:"objectRef"`
-				RequestURI string `json:"requestURI"`
-			} `json:"id"`
-		} `json:"object"`
-	}
-	if json.Unmarshal([]byte(message), &msg) != nil {
-		return ""
-	}
-	if ref := msg.Object.ID.ObjectRef; ref != "" {
-		var objectRef struct {
-			Namespace string `json:"Namespace"`
-		}
-		if json.Unmarshal([]byte(ref), &objectRef) == nil && objectRef.Namespace != "" {
-			return objectRef.Namespace
-		}
-	}
-	if m := namespaceInURI.FindStringSubmatch(msg.Object.ID.RequestURI); m != nil {
-		return m[1]
-	}
-	return ""
+	return parseMessage(message).namespace
 }
 
 // namespaceFilter keeps records whose namespace is in the set; an empty filter keeps all.

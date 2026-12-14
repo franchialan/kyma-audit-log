@@ -55,6 +55,7 @@ func newRootCmd() *cobra.Command {
 
 	rootCmd.AddCommand(newGetCmd())
 	rootCmd.AddCommand(newServeCmd())
+	rootCmd.AddCommand(newSyncCmd())
 	return rootCmd
 }
 

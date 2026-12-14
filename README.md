@@ -119,10 +119,10 @@ go run main.go get
 go run main.go serve
 ```
 
-#### Option B: Run with Docker
+#### Option C: Run with Docker
 
 ```bash
-# Build and start the web UI — open http://localhost:8080
+# Postgres + sync + dashboard — open http://localhost:8080
 make compose-up
 
 # Binding file somewhere else? Point to it (use $HOME, not ~):
@@ -132,7 +132,7 @@ AUDITLOG_BINDING=$HOME/.config/auditlog/servicebinding.json make compose-up
 make compose-down
 ```
 
-The container runs the web server and forwards port 8080, so the range, search, and category filters are all done in the browser. See [Running with Docker](#running-with-docker) for plain `docker run` and CLI usage.
+This starts a local Postgres that keeps the last 7 days of audit logs, a sync that fills it, and the dashboard reading from it: no 20,000-record limit, and filters and counts answer in milliseconds. The first start loads the 7 days in the background (see [Database mode](#database-mode-postgres)). See [Running with Docker](#running-with-docker) for plain `docker run` and CLI usage.
 
 ---
 
@@ -254,18 +254,21 @@ Then open **http://localhost:8080** in your browser.
 
 ### Docker Compose (recommended)
 
-`docker-compose.yml` builds the image, forwards the port, and mounts the binding file read-only:
+`docker-compose.yml` runs three containers: **Postgres** (data in the `auditlog-db` volume, not published on your machine), **sync** (keeps the last 7 days, see [Database mode](#database-mode-postgres)), and the **dashboard** reading from the database. The binding file is mounted read-only:
 
 ```bash
 make compose-up      # build (with version info) and start in the background
-make compose-logs    # follow the logs
-make compose-down    # stop and remove
+make compose-logs    # follow the logs: the first start loads 7 days (~25 min)
+make compose-down    # stop (keeps the database)
+make compose-reset   # stop and delete the database
 ```
 
 | Variable | Description | Default |
 |---|---|---|
 | `AUDITLOG_BINDING` | Path to the service binding file (use `$HOME`, not `~`) | `./servicebinding.json` |
 | `AUDITLOG_PORT` | Port on your machine (published on `127.0.0.1` only) | `8080` |
+| `AUDITLOG_RETENTION_DAYS` | Days of audit logs kept in the database (1–90) | `7` |
+| `AUDITLOG_DB_PASSWORD` | Password of the local Postgres (only reachable by the auditlog containers) | `auditlog-local` |
 
 ```bash
 AUDITLOG_BINDING=$HOME/.config/auditlog/servicebinding.json AUDITLOG_PORT=3000 make compose-up
@@ -353,6 +356,41 @@ docker run --rm \
 
 ---
 
+## Database mode (Postgres)
+
+Reading the API on demand works for short ranges, but a busy subaccount has about 15,000 records per hour, so a 2-day range takes 15–20 minutes to read and the dashboard can only hold 20,000 records. With a database, `auditlog sync` reads every record **once** and the dashboard queries Postgres:
+
+- no record limit: pages of 200, newest first, through the whole range
+- filters, search, sorting, and namespace/category counts answer in milliseconds (measured on one day of a busy subaccount, 362,000 records: first page 56 ms, a namespace 6–60 ms, counts for the whole day 131 ms)
+- the API is read once instead of on every dashboard request. Reading audit logs creates audit log records itself (`data read event`, 17% of one sample), so this also keeps that noise down
+- the database can be shared by a team (see [Kyma](#run-on-kyma-90-days))
+
+```text
+auditlog sync   ──reads new records every 5 min──▶  Postgres  ◀──queries──  auditlog serve --db-url
+(loads the retention window once, in parallel)    (one partition per day)    (dashboard)
+```
+
+**How the data is stored:** one row per record, keyed by `message_uuid` so overlapping reads never create duplicates. Each row keeps the original record and these extracted, indexed fields: time, category, namespace, user, verb (`create`, `patch`, `delete`, `data read event`, …), resource and subresource (`configmaps`, `serviceaccounts/token`, …), object name, request path, and response status. The search box uses Postgres full-text search on those fields and returns records containing every word, in any of them: on one real day, `update secrets northstar-system` found 588 records in 8 ms (583 are updates of Secrets in that namespace; the others matched a word in the request path). The table has one partition per day, so dropping days beyond the retention is instant.
+
+**Size and load time** (measured, busy subaccount): about 362,000 records and 1.2 GB per day, so about **8 GB for 7 days** and **106 GB for 90 days**. The first load reads 6-hour chunks in parallel: with the default 3 readers it got about 1,750 records per second (one reader: 710), so **about 25 minutes for 7 days** and **about 5 hours for 90 days**. It can be interrupted and resumes where it stopped. After that, each run only reads the last minutes.
+
+**Run it:**
+
+```bash
+# Locally with Docker: Postgres + sync + dashboard, 7 days
+make compose-up
+
+# Or with an existing Postgres, e.g. a Homebrew install of auditlog
+auditlog serve --db-url postgres://user:pass@localhost:5432/auditlog --sync   # dashboard + sync in one process
+auditlog sync  --db-url postgres://user:pass@localhost:5432/auditlog          # sync only (e.g. a separate service)
+```
+
+While the first load runs, the dashboard already works; a banner lists the parts of the range not loaded yet, and the newest days are loaded first. Without `--db-url`, `auditlog serve` reads the API on demand as before.
+
+### Run on Kyma (90 days)
+
+`k8s/` has the manifests to run Postgres, sync with a **90-day** retention, and the dashboard in a Kyma cluster: `kubectl apply -k k8s/`. The dashboard is only reachable with `kubectl port-forward`, since it has no login. See [k8s/README.md](k8s/README.md) for the secrets, sizing, and steps.
+
 ## Commands & Flags
 
 ### `auditlog get`
@@ -379,6 +417,27 @@ Start the web server.
 | `--time-to` | Pre-fill the dashboard end time (UTC) | _(empty)_ |
 
 When `--time-from` or `--time-to` is set, the dashboard opens with that range filled in and loads it automatically. Invalid timestamps, or a start after the end, stop the server with an error.
+
+Database flags (see [Database mode](#database-mode-postgres)):
+
+| Flag | Description | Default |
+|---|---|---|
+| `--db-url` | Postgres URL; the dashboard reads from the database instead of the API | `$AUDITLOG_DB_URL` |
+| `--sync` | Also keep the database up to date from this process | `$AUDITLOG_SYNC` |
+| `--retention-days`, `--interval`, `--overlap`, `--concurrency` | Same as `auditlog sync` | |
+
+### `auditlog sync`
+
+Keep a Postgres database up to date with the audit logs.
+
+| Flag | Description | Default |
+|---|---|---|
+| `--db-url` | Postgres URL | `$AUDITLOG_DB_URL` |
+| `--retention-days` | Days kept in the database (1–90); older days are dropped | `$AUDITLOG_RETENTION_DAYS` or `7` |
+| `--interval` | How often to read new records | `5m` |
+| `--overlap` | Recent time re-read every run, for records the API publishes late | `15m` |
+| `--concurrency` | 6-hour chunks read in parallel during the initial load (the API allows 4–8 requests per second) | `3` |
+| `--once` | Sync once and exit | `false` |
 
 ### Global Flags
 
@@ -513,7 +572,8 @@ make help
 | `make docker-run` | Run web server in Docker |
 | `make docker-get` | Fetch logs via Docker (stdout) |
 | `make docker-export` | Export logs to local `audit-logs.json` via Docker |
-| `make compose-up` | Build and start the web UI with Docker Compose |
+| `make compose-up` | Build and start Postgres, sync, and the dashboard with Docker Compose |
+| `make compose-reset` | Stop Docker Compose and delete the local audit log database |
 | `make compose-logs` | Follow the Docker Compose logs |
 | `make compose-down` | Stop and remove the Docker Compose service |
 | `make release` | Cross-compile for macOS, Linux, and Windows |

@@ -1,35 +1,73 @@
-# Audit Log Viewer web UI: http://localhost:8080
+# Local audit log database and dashboard: http://localhost:8080
 #
 #   make compose-up      # build with version info and start
-#   docker compose up -d # same, without version info
+#   make compose-logs    # follow the logs (the first start loads 7 days, ~1 hour in a busy subaccount)
+#   make compose-down    # stop (the database volume is kept)
 #
 # The binding file defaults to ./servicebinding.json. Point elsewhere with:
-#   AUDITLOG_BINDING=$HOME/.config/auditlog/servicebinding.json docker compose up -d
+#   AUDITLOG_BINDING=$HOME/.config/auditlog/servicebinding.json make compose-up
+#
+# Postgres is not published on your machine: only the two auditlog containers reach it.
+x-auditlog: &auditlog
+  build:
+    context: .
+    args:
+      VERSION: ${VERSION:-dev}
+      COMMIT: ${COMMIT:-unknown}
+      BUILD_DATE: ${BUILD_DATE:-unknown}
+  image: audit-log-viewer:latest
+  environment:
+    AUDITLOG_DB_URL: postgres://auditlog:${AUDITLOG_DB_PASSWORD:-auditlog-local}@postgres:5432/auditlog?sslmode=disable
+    AUDITLOG_RETENTION_DAYS: ${AUDITLOG_RETENTION_DAYS:-7}
+  volumes:
+    - type: bind
+      source: ${AUDITLOG_BINDING:-./servicebinding.json}
+      target: /home/appuser/servicebinding.json
+      read_only: true
+      # Fail clearly when the file is missing instead of creating an empty directory.
+      bind:
+        create_host_path: false
+  depends_on:
+    postgres:
+      condition: service_healthy
+  restart: unless-stopped
+
 services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: auditlog-postgres
+    environment:
+      POSTGRES_USER: auditlog
+      POSTGRES_PASSWORD: ${AUDITLOG_DB_PASSWORD:-auditlog-local}
+      POSTGRES_DB: auditlog
+    volumes:
+      - auditlog-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "auditlog", "-d", "auditlog"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Keeps the database up to date: loads the retention window once, then every 5 minutes reads new records.
+  sync:
+    <<: *auditlog
+    container_name: auditlog-sync
+    command: ["sync"]
+
+  # Dashboard reading from the database.
   auditlog:
-    build:
-      context: .
-      args:
-        VERSION: ${VERSION:-dev}
-        COMMIT: ${COMMIT:-unknown}
-        BUILD_DATE: ${BUILD_DATE:-unknown}
-    image: audit-log-viewer:latest
+    <<: *auditlog
     container_name: audit-log-viewer
     command: ["serve", "--host", "0.0.0.0"]
     ports:
       # Only reachable from this machine: the dashboard exposes audit logs.
       - "127.0.0.1:${AUDITLOG_PORT:-8080}:8080"
-    volumes:
-      - type: bind
-        source: ${AUDITLOG_BINDING:-./servicebinding.json}
-        target: /home/appuser/servicebinding.json
-        read_only: true
-        # Fail clearly when the file is missing instead of creating an empty directory.
-        bind:
-          create_host_path: false
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8080/"]
       interval: 30s
       timeout: 5s
       retries: 3
-    restart: unless-stopped
+
+volumes:
+  auditlog-db:
