@@ -17,8 +17,11 @@ const (
 	maxPageSize     = 1000
 )
 
-// parseDBQuery reads the filters shared by the database endpoints.
-func parseDBQuery(r *http.Request) (dbQuery, error) {
+// parseDBQuery reads the filters shared by the database endpoints. The part of the
+// range older than the database retention (days) is cut off and reported in
+// q.Older: the limit moves with the clock, so a start picked at the limit a minute
+// ago must still work.
+func parseDBQuery(r *http.Request, days int) (dbQuery, error) {
 	v := r.URL.Query()
 	now := nowFunc()
 	from, to := v.Get("time_from"), v.Get("time_to")
@@ -39,6 +42,15 @@ func parseDBQuery(r *http.Request) (dbQuery, error) {
 	if to != "" {
 		q.To, _ = time.Parse(timeLayout, to)
 	}
+	earliest := now.UTC().Add(-time.Duration(days) * 24 * time.Hour).Truncate(time.Second)
+	if q.From.Before(earliest) {
+		q.Older = &interval{q.From, earliest}
+		if q.To.Before(earliest) {
+			q.Older.To = q.To
+			q.To = earliest // nothing of the range is in the database
+		}
+		q.From = earliest
+	}
 	if n, err := strconv.Atoi(v.Get("limit")); err == nil && n > 0 {
 		q.Limit = min(n, maxPageSize)
 	}
@@ -51,9 +63,21 @@ func parseDBQuery(r *http.Request) (dbQuery, error) {
 // dbHandlers serves the dashboard from the database; sync is set when the same
 // process keeps the database up to date (auditlog serve --sync).
 type dbHandlers struct {
-	store         *store
-	sync          *syncer
+	store *store
+	sync  *syncer
+	// retentionDays is used until a sync has saved its own --retention-days.
 	retentionDays int
+}
+
+// days returns the retention of the sync that fills the database, so a dashboard
+// started with other flags still offers exactly the stored range.
+func (h *dbHandlers) days(r *http.Request) int {
+	if v, err := h.store.setting(r.Context(), "retention_days"); err == nil {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= retentionDays {
+			return n
+		}
+	}
+	return h.retentionDays
 }
 
 func (h *dbHandlers) register(mux *http.ServeMux) {
@@ -71,10 +95,15 @@ type dbQueryResponse struct {
 	// Missing lists parts of the range the database doesn't hold yet (initial load
 	// still running, or older than the retention).
 	Missing []interval `json:"missing"`
+	// Older is the part of the requested range before the database retention,
+	// left out of the results (read it from the API).
+	Older *interval `json:"older,omitempty"`
+	// RetentionDays is the database retention that Older refers to.
+	RetentionDays int `json:"retentionDays"`
 }
 
 func (h *dbHandlers) query(w http.ResponseWriter, r *http.Request) {
-	q, err := parseDBQuery(r)
+	q, err := parseDBQuery(r, h.days(r))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -89,7 +118,8 @@ func (h *dbHandlers) query(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, dbQueryResponse{Total: total, Offset: q.Offset, Limit: q.Limit, Records: records, Missing: missing})
+	writeJSON(w, dbQueryResponse{Total: total, Offset: q.Offset, Limit: q.Limit, Records: records, Missing: missing,
+		Older: q.Older, RetentionDays: h.days(r)})
 }
 
 // coverageSlack is how far past the coverage a range may end without being
@@ -122,7 +152,7 @@ func missingParts(rng interval, cov []interval) []interval {
 }
 
 func (h *dbHandlers) facets(w http.ResponseWriter, r *http.Request) {
-	q, err := parseDBQuery(r)
+	q, err := parseDBQuery(r, h.days(r))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -141,7 +171,12 @@ func (h *dbHandlers) status(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	resp := map[string]any{"database": stats, "retentionDays": h.retentionDays}
+	exclude, err := h.store.setting(r.Context(), "exclude")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp := map[string]any{"database": stats, "retentionDays": h.days(r), "exclude": exclude}
 	if h.sync != nil {
 		resp["sync"] = h.sync.snapshot()
 	}
@@ -150,7 +185,7 @@ func (h *dbHandlers) status(w http.ResponseWriter, r *http.Request) {
 
 // export streams every matching record (no page limit) as CSV or a JSON array.
 func (h *dbHandlers) export(w http.ResponseWriter, r *http.Request) {
-	q, err := parseDBQuery(r)
+	q, err := parseDBQuery(r, h.days(r))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return

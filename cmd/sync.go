@@ -23,6 +23,8 @@ type syncConfig struct {
 	Interval      time.Duration
 	Overlap       time.Duration
 	Concurrency   int
+	Exclude       []string // --exclude rules, parsed by validate into rules
+	rules         excludeRules
 }
 
 // registerSyncFlags adds the database and sync flags; environment variables set the
@@ -37,6 +39,12 @@ func registerSyncFlags(cmd *cobra.Command, cfg *syncConfig) {
 		"Re-read this much of the most recent synced time each run, for records the API publishes late")
 	cmd.Flags().IntVar(&cfg.Concurrency, "concurrency", 3,
 		"Time chunks read in parallel during the initial load (the API allows 4-8 requests per second)")
+	var exclude []string
+	if env := os.Getenv("AUDITLOG_EXCLUDE"); env != "" {
+		exclude = []string{env}
+	}
+	cmd.Flags().StringArrayVar(&cfg.Exclude, "exclude", exclude,
+		"Don't store records matching field=value[,field=value...] (* is a wildcard; repeatable; default: $AUDITLOG_EXCLUDE, rules separated by ;)")
 }
 
 func envBool(name string) bool {
@@ -51,7 +59,12 @@ func envInt(name string, def int) int {
 	return def
 }
 
-func (c syncConfig) validate() error {
+func (c *syncConfig) validate() error {
+	rules, err := parseExcludeRules(c.Exclude)
+	if err != nil {
+		return err
+	}
+	c.rules = rules
 	if c.RetentionDays < 1 || c.RetentionDays > retentionDays {
 		return fmt.Errorf("--retention-days must be between 1 and %d (the Audit Log Service keeps %d days)", retentionDays, retentionDays)
 	}
@@ -70,6 +83,7 @@ type syncStatus struct {
 	ChunksTotal  int       `json:"chunksTotal"`
 	ChunksDone   int       `json:"chunksDone"`
 	Inserted     int       `json:"inserted"`
+	Excluded     int       `json:"excluded"`
 	Scanned      int       `json:"scanned"`
 	LastRun      time.Time `json:"lastRun,omitempty"`
 	LastError    string    `json:"lastError,omitempty"`
@@ -125,6 +139,12 @@ func syncChunks(ivs []interval) []interval {
 // records are available soonest during a long initial load.
 func (s *syncer) runOnce(ctx context.Context, now time.Time) error {
 	now = now.UTC().Truncate(time.Second)
+	// Saved so the dashboard can tell which records the database leaves out.
+	for key, value := range map[string]string{"exclude": s.cfg.rules.String(), "retention_days": strconv.Itoa(s.cfg.RetentionDays)} {
+		if err := s.store.setSetting(ctx, key, value); err != nil {
+			return fmt.Errorf("saving sync settings: %w", err)
+		}
+	}
 	window := interval{From: now.Add(-time.Duration(s.cfg.RetentionDays) * 24 * time.Hour), To: now}
 	if dropped, err := s.store.prune(ctx, window.From); err != nil {
 		return fmt.Errorf("dropping old days: %w", err)
@@ -151,7 +171,7 @@ func (s *syncer) runOnce(ctx context.Context, now time.Time) error {
 
 	s.mu.Lock()
 	s.status.Running, s.status.ChunksTotal, s.status.ChunksDone = true, len(chunks), 0
-	s.status.Inserted, s.status.Scanned, s.status.LastError = 0, 0, ""
+	s.status.Inserted, s.status.Excluded, s.status.Scanned, s.status.LastError = 0, 0, 0, ""
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -204,18 +224,20 @@ func (s *syncer) runOnce(ctx context.Context, now time.Time) error {
 // syncChunk stores every record of chunk and then marks it covered, up to safe.
 func (s *syncer) syncChunk(ctx context.Context, chunk interval, safe time.Time) error {
 	started := time.Now()
-	scanned, inserted := 0, 0
+	scanned, inserted, excluded := 0, 0, 0
 	from, to := chunk.From.Format(timeLayout), chunk.To.Format(timeLayout)
 	err := forEachPage(ctx, s.client, from, to, func(page []json.RawMessage, hasMore bool) error {
-		n, err := s.store.insert(ctx, page)
+		n, x, err := s.store.insertExcluding(ctx, page, s.cfg.rules)
 		if err != nil {
 			return err
 		}
 		scanned += len(page)
 		inserted += n
+		excluded += x
 		s.mu.Lock()
 		s.status.Scanned += len(page)
 		s.status.Inserted += n
+		s.status.Excluded += x
 		s.mu.Unlock()
 		return nil
 	})
@@ -235,7 +257,11 @@ func (s *syncer) syncChunk(ctx context.Context, chunk interval, safe time.Time) 
 	s.status.ChunksDone++
 	done, total := s.status.ChunksDone, s.status.ChunksTotal
 	s.mu.Unlock()
-	s.logf("sync: %s → %s: %d records read, %d new (%s) [%d/%d]", from, to, scanned, inserted,
+	excludedNote := ""
+	if excluded > 0 {
+		excludedNote = fmt.Sprintf(", %d excluded", excluded)
+	}
+	s.logf("sync: %s → %s: %d records read, %d new%s (%s) [%d/%d]", from, to, scanned, inserted, excludedNote,
 		time.Since(started).Round(time.Second), done, total)
 	return nil
 }
@@ -269,15 +295,22 @@ func newSyncCmd() *cobra.Command {
 dashboard ("auditlog serve --db-url ...") can page, filter, and count any range
 of the retention window instantly.
 
-The first run loads the whole retention window, reading several days in
-parallel (--concurrency); it can be stopped and resumed. Later runs, every
+The first run loads the whole retention window, reading several 6-hour chunks
+in parallel (--concurrency); it can be stopped and resumed. Later runs, every
 --interval, only read what is new, plus the last --overlap of time because the
 API can publish records some minutes late. Days older than --retention-days are
 dropped.
 
+--exclude leaves out records matching all the given fields, e.g. noisy
+permission checks of a controller. Fields: user, namespace, verb, resource,
+subresource, name, category, tenant, status; * matches any text. Rules apply to
+records synced from then on; records already stored stay until their day is
+dropped. The dashboard shows the rules in its status line.
+
 Example:
   auditlog sync --db-url postgres://auditlog:secret@localhost:5432/auditlog
-  auditlog sync --retention-days 90 --once`,
+  auditlog sync --retention-days 90 --once
+  auditlog sync --exclude 'user=system:serviceaccount:*:kyverno-*,resource=selfsubjectaccessreviews'`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := cfg.validate(); err != nil {
 				return err
@@ -305,6 +338,7 @@ Example:
 				return err
 			}
 			log.Printf("sync: keeping %d day(s) of audit logs, checking every %s", cfg.RetentionDays, cfg.Interval)
+			logExcludeRules(cfg.rules)
 			s.loop(ctx)
 			return nil
 		},
@@ -312,4 +346,10 @@ Example:
 	registerSyncFlags(cmd, &cfg)
 	cmd.Flags().BoolVar(&once, "once", false, "Sync once and exit instead of running continuously")
 	return cmd
+}
+
+func logExcludeRules(rules excludeRules) {
+	if len(rules) > 0 {
+		log.Printf("sync: not storing records matching: %s", rules)
+	}
 }

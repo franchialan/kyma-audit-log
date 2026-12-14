@@ -228,6 +228,27 @@ func TestStore_QueryFiltersSortsAndPages(t *testing.T) {
 		t.Errorf("time window ascending: total %d", total)
 	}
 
+	// Sorting by a column: ties are newest first, with or without a filter.
+	ids := func(page []json.RawMessage) string {
+		var out []string
+		for _, r := range page {
+			var m map[string]any
+			json.Unmarshal(r, &m)
+			out = append(out, m["message_uuid"].(string))
+		}
+		return strings.Join(out, " ")
+	}
+	q = day
+	q.Sort, q.Ascending, q.Limit = "username", true, 7
+	if _, page, _ := st.query(ctx, q); ids(page) != "id-20 id-15 id-10 id-05 id-00 id-21 id-16" {
+		t.Errorf("by user ascending = %s, want alice's newest first, then kubelet's", ids(page))
+	}
+	q.Ascending = false
+	q.Namespaces = newNamespaceFilter([]string{"tmlp", "-"})
+	if _, page, _ := st.query(ctx, q); ids(page) != "id-21 id-16 id-11 id-06 id-01 id-20 id-15" {
+		t.Errorf("filtered, by user descending = %s, want kubelet's newest first, then alice's", ids(page))
+	}
+
 	q = day
 	q.Namespaces = newNamespaceFilter([]string{"tmlp"})
 	nsCounts, cats, err := st.facets(ctx, q)

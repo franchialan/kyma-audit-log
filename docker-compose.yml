@@ -19,6 +19,8 @@ x-auditlog: &auditlog
   environment:
     AUDITLOG_DB_URL: postgres://auditlog:${AUDITLOG_DB_PASSWORD:-auditlog-local}@postgres:5432/auditlog?sslmode=disable
     AUDITLOG_RETENTION_DAYS: ${AUDITLOG_RETENTION_DAYS:-7}
+    # Records not to store, e.g. "user=system:serviceaccount:*:kyverno-cleanup-controller,resource=selfsubjectaccessreviews"
+    AUDITLOG_EXCLUDE: ${AUDITLOG_EXCLUDE:-}
   volumes:
     - type: bind
       source: ${AUDITLOG_BINDING:-./servicebinding.json}

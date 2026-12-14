@@ -159,3 +159,60 @@ func TestMissingParts(t *testing.T) {
 		t.Errorf("an empty database misses the whole range, got %v", got)
 	}
 }
+
+func TestDBAPI_RangeLimitedToDatabaseRetention(t *testing.T) {
+	mux, st := dbServer(t) // retention flag 7 days, now 2026-12-13T12:00:00, records on 2026-12-12
+	var r dbQueryResponse
+
+	// A start before the retention is cut off, not rejected: the limit moves with
+	// the clock, so a start picked at the limit must keep working.
+	rec := getJSON(t, mux, "/api/db/query?time_from=2026-12-01T00:00:00&time_to=2026-12-12T23:59:59&namespace=tmlp", &r)
+	if rec.Code != http.StatusOK || r.Total != 10 || r.RetentionDays != 7 {
+		t.Fatalf("start 12 days back: status %d, total %d, retention %d; want 200, 10, 7", rec.Code, r.Total, r.RetentionDays)
+	}
+	if r.Older == nil || !r.Older.From.Equal(at("2026-12-01T00:00:00")) || !r.Older.To.Equal(at("2026-12-06T12:00:00")) {
+		t.Errorf("older = %v, want 2026-12-01T00:00 → 2026-12-06T12:00 (the retention limit)", r.Older)
+	}
+	for _, m := range r.Missing {
+		if m.From.Before(at("2026-12-06T12:00:00")) {
+			t.Errorf("the cut-off part must not also be reported as missing: %v", r.Missing)
+		}
+	}
+
+	// A range entirely before the retention returns nothing, and says why.
+	r = dbQueryResponse{}
+	rec = getJSON(t, mux, "/api/db/query?time_from=2026-12-01T00:00:00&time_to=2026-12-02T00:00:00", &r)
+	if rec.Code != http.StatusOK || r.Total != 0 || r.Older == nil || !r.Older.To.Equal(at("2026-12-02T00:00:00")) || len(r.Missing) != 0 {
+		t.Errorf("range 11-12 days back: status %d, total %d, older %v, missing %v", rec.Code, r.Total, r.Older, r.Missing)
+	}
+	for _, path := range []string{"/api/db/facets", "/api/db/export?format=json&"} {
+		sep := "?"
+		if strings.HasSuffix(path, "&") {
+			sep = ""
+		}
+		if rec := getJSON(t, mux, path+sep+"time_from=2026-12-01T00:00:00", nil); rec.Code != http.StatusOK {
+			t.Errorf("%s with an old start: status %d, want 200", path, rec.Code)
+		}
+	}
+	// Beyond the 90 days of the API the range is still an error.
+	if rec := getJSON(t, mux, "/api/db/query?time_from=2026-08-01T00:00:00", nil); rec.Code != http.StatusBadRequest {
+		t.Errorf("older than 90 days: status %d, want 400", rec.Code)
+	}
+
+	// The retention saved by the sync wins over the dashboard's flag.
+	st.setSetting(context.Background(), "retention_days", "30")
+	r = dbQueryResponse{}
+	getJSON(t, mux, "/api/db/query?time_from=2026-11-20T00:00:00", &r)
+	if r.Older != nil || r.RetentionDays != 30 {
+		t.Errorf("23 days back with a 30-day sync: older %v, retention %d", r.Older, r.RetentionDays)
+	}
+	var s struct {
+		RetentionDays int `json:"retentionDays"`
+	}
+	getJSON(t, mux, "/api/db/status", &s)
+	page := httptest.NewRecorder()
+	mux.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/", nil))
+	if s.RetentionDays != 30 || !regexp.MustCompile(`const retentionDays =\s*30\s*;`).MatchString(page.Body.String()) {
+		t.Errorf("status retentionDays = %d; the dashboard should limit its date pickers to 30 days", s.RetentionDays)
+	}
+}

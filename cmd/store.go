@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -60,6 +61,13 @@ CREATE TABLE IF NOT EXISTS sync_coverage (
 	from_ts timestamptz PRIMARY KEY,
 	to_ts   timestamptz NOT NULL
 );
+
+-- Settings of the last sync run that the dashboard shows (e.g. exclude rules).
+CREATE TABLE IF NOT EXISTS sync_settings (
+	key        text PRIMARY KEY,
+	value      text NOT NULL,
+	updated_at timestamptz NOT NULL DEFAULT now()
+);
 `
 
 func openStore(ctx context.Context, dbURL string) (*store, error) {
@@ -69,6 +77,13 @@ func openStore(ctx context.Context, dbURL string) (*store, error) {
 	cfg, err := pgxpool.ParseConfig(dbURL)
 	if err != nil {
 		return nil, fmt.Errorf("parsing database URL: %w", err)
+	}
+	// Return timestamps in UTC, like the API and the dashboard, whatever the
+	// time zone of the machine.
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		conn.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID,
+			Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC}})
+		return nil
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -125,8 +140,15 @@ func (s *store) ensurePartitions(ctx context.Context, days map[time.Time]bool) e
 // skipped, so overlapping reads of the API are harmless. It returns how many
 // records were new.
 func (s *store) insert(ctx context.Context, records []json.RawMessage) (int, error) {
+	n, _, err := s.insertExcluding(ctx, records, nil)
+	return n, err
+}
+
+// insertExcluding is insert without the records matching rules; it also returns
+// how many records were dropped by the rules.
+func (s *store) insertExcluding(ctx context.Context, records []json.RawMessage, rules excludeRules) (inserted, excluded int, err error) {
 	if len(records) == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	n := len(records)
 	cols := make([][]string, 12)
@@ -141,6 +163,10 @@ func (s *store) insert(ctx context.Context, records []json.RawMessage) (int, err
 		if err != nil || f.UUID == "" {
 			continue // a record without time or id can't be stored or deduplicated
 		}
+		if rules.match(f) {
+			excluded++
+			continue
+		}
 		days[dayStart(f.Time)] = true
 		times = append(times, f.Time)
 		for i, v := range []string{f.UUID, f.Category, f.Tenant, f.Username, f.Namespace, f.Verb,
@@ -150,10 +176,10 @@ func (s *store) insert(ctx context.Context, records []json.RawMessage) (int, err
 		raws = append(raws, string(raw))
 	}
 	if len(times) == 0 {
-		return 0, nil
+		return 0, excluded, nil
 	}
 	if err := s.ensurePartitions(ctx, days); err != nil {
-		return 0, err
+		return 0, excluded, err
 	}
 	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO audit_records (message_uuid, time, category, tenant, username, namespace, verb,
@@ -163,9 +189,25 @@ func (s *store) insert(ctx context.Context, records []json.RawMessage) (int, err
 		ON CONFLICT DO NOTHING`,
 		cols[0], times, cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8], cols[9], cols[10], raws)
 	if err != nil {
-		return 0, fmt.Errorf("inserting records: %w", err)
+		return 0, excluded, fmt.Errorf("inserting records: %w", err)
 	}
-	return int(tag.RowsAffected()), nil
+	return int(tag.RowsAffected()), excluded, nil
+}
+
+func (s *store) setSetting(ctx context.Context, key, value string) error {
+	_, err := s.pool.Exec(ctx, `INSERT INTO sync_settings (key, value) VALUES ($1, $2)
+		ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()`, key, value)
+	return err
+}
+
+// setting returns a value saved by setSetting, or "" if there is none.
+func (s *store) setting(ctx context.Context, key string) (string, error) {
+	var v string
+	err := s.pool.QueryRow(ctx, `SELECT value FROM sync_settings WHERE key = $1`, key).Scan(&v)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return v, err
 }
 
 // interval is a half-open time range [from, to).
@@ -340,6 +382,7 @@ type dbQuery struct {
 	Ascending  bool
 	Limit      int
 	Offset     int
+	Older      *interval // set by parseDBQuery: requested time before the database retention
 }
 
 var sortColumns = map[string]string{
@@ -391,7 +434,20 @@ func (s *store) query(ctx context.Context, q dbQuery) (total int, records []json
 	if q.Ascending {
 		dir = "ASC"
 	}
-	order := fmt.Sprintf(" ORDER BY %s %s, time %s, message_uuid", col, dir, dir)
+	sortExpr := col
+	if col != "time" && (q.Namespaces.active() || q.Category != "" || q.Search != "") {
+		// With a filter, reading the filtered rows and sorting them is fast. Postgres
+		// would otherwise walk the whole sort column's index (every record of the
+		// range) for the few matching rows: 7 s instead of 0.1 s for one namespace
+		// over 30 days. The expression keeps the order but can't use that index.
+		sortExpr = "(" + col + " || '')"
+	}
+	// Ties are newest first, matching the (column, time DESC) indexes: an ascending
+	// time tie-break re-sorted the 1.2 million records without a namespace (30 days).
+	order := fmt.Sprintf(" ORDER BY %s %s, time DESC, message_uuid", sortExpr, dir)
+	if col == "time" {
+		order = fmt.Sprintf(" ORDER BY time %s, message_uuid", dir)
+	}
 	args = append(args, q.Limit, q.Offset)
 	rows, err := s.pool.Query(ctx, fmt.Sprintf("SELECT record FROM audit_records%s%s LIMIT $%d OFFSET $%d",
 		where, order, len(args)-1, len(args)), args...)

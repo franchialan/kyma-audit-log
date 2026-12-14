@@ -92,6 +92,7 @@ Example:
 				opts.DB.sync = newSyncer(syncCfg, st, client)
 				go opts.DB.sync.loop(ctx)
 				log.Printf("sync: keeping %d day(s) of audit logs, checking every %s", syncCfg.RetentionDays, syncCfg.Interval)
+				logExcludeRules(syncCfg.rules)
 			}
 			return runServer(host, port, opts)
 		},
@@ -195,13 +196,17 @@ func dashboardHandler(opts serverOptions) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
+		days := retentionDays
+		if opts.DB != nil {
+			days = opts.DB.days(r)
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		dashboardTmpl.Execute(w, struct {
 			TimeFrom, TimeTo string
 			RetentionDays    int
 			LargeRangeHours  int
 			DBMode           bool
-		}{opts.TimeFrom, opts.TimeTo, retentionDays, int(largeRange.Hours()), opts.DB != nil})
+		}{opts.TimeFrom, opts.TimeTo, days, int(largeRange.Hours()), opts.DB != nil})
 	}
 }
 
@@ -497,13 +502,15 @@ const DB_MODE = {{.DBMode}};
 const DB_SORT_KEYS = ['time', 'category', 'namespace', 'username', 'tenant', 'message_uuid', null];
 let db = { offset: 0, limit: 200, total: 0, sort: 'time', asc: false, categories: new Map(), timer: null, seq: 0 };
 
-// Logs older than the retention window cannot be retrieved.
+// Logs older than the retention window cannot be retrieved (in database mode: the
+// days the database keeps).
 const retentionDays = {{.RetentionDays}};
 const earliestUTC = new Date(Date.now() - retentionDays * 86400000).toISOString().slice(0, 19);
 document.getElementById('timeFrom').min = earliestUTC;
 document.getElementById('timeTo').min = earliestUTC;
-document.getElementById('retentionHint').textContent =
-  'Last ' + retentionDays + ' days only (from ' + earliestUTC.replace('T', ' ') + ' UTC) · empty From = 1 hour before To';
+document.getElementById('retentionHint').textContent = DB_MODE
+  ? 'Database keeps the last ' + retentionDays + ' days (from ' + earliestUTC.replace('T', ' ') + ' UTC; older: auditlog get) · empty From = 1 hour before To'
+  : 'Last ' + retentionDays + ' days only (from ' + earliestUTC.replace('T', ' ') + ' UTC) · empty From = 1 hour before To';
 
 // Busy subaccounts have more than 10,000 records per hour; ask before fetching days of data.
 const largeRangeHours = {{.LargeRangeHours}};
@@ -933,7 +940,7 @@ async function dbLoad() {
     namespaceCounts = new Map(Object.entries(facets.namespaces || {}));
     db.categories = new Map(Object.entries(facets.categories || {}));
     fetchedNamespace = '';
-    showMissing(result.missing || []);
+    showMissing(result.missing || [], result.older, result.retentionDays);
     if (!tableBuilt) {
       document.getElementById('search').placeholder = 'Search user, namespace, verb, resource, path, status...';
       renderTable();
@@ -983,20 +990,24 @@ function renderDbPage(body) {
   document.getElementById('nextPage').disabled = last >= db.total;
 }
 
-// showMissing warns when part of the range isn't in the database yet.
-function showMissing(missing) {
+// showMissing warns when part of the range is older than the database keeps, or
+// isn't in the database yet.
+function showMissing(missing, older, days) {
   const banner = document.getElementById('truncatedBanner');
-  if (!missing.length) {
-    banner.style.display = 'none';
-    banner.textContent = '';
-    return;
-  }
   const fmt = t => t.slice(0, 16).replace('T', ' ');
-  banner.textContent = 'Part of this range is not in the database yet: ' +
-    missing.map(m => fmt(m.from) + ' → ' + fmt(m.to)).join(', ') + ' UTC. ' +
-    'Records there are not shown: the initial load may still be running, or the range is older than the ' +
-    'database retention. Newer days are loaded first.';
-  banner.style.display = 'block';
+  const notes = [];
+  if (older) {
+    notes.push('The database keeps the last ' + days + ' days: records before ' + fmt(older.to) + ' UTC are not shown' +
+      ' (requested from ' + fmt(older.from) + '). For older audit logs use "auditlog get" or the dashboard without' +
+      ' --db-url, which read the API (last 90 days).');
+  }
+  if (missing.length) {
+    notes.push('Part of this range is not in the database yet: ' +
+      missing.map(m => fmt(m.from) + ' → ' + fmt(m.to)).join(', ') + ' UTC. ' +
+      'Records there are not shown while the initial load runs; newer days are loaded first.');
+  }
+  banner.textContent = notes.join(' ');
+  banner.style.display = notes.length ? 'block' : 'none';
 }
 
 // dbStatusLoop shows the database size and the sync progress.
@@ -1012,6 +1023,7 @@ async function dbStatusLoop() {
       if (s && s.running && s.chunksTotal > 1) text += ' · loading ' + s.chunksDone + '/' + s.chunksTotal + ' days (' + fmt(s.inserted) + ' new records)';
       else if (s && s.running) text += ' · syncing new records…';
       if (s && s.lastError) text += ' · last sync error: ' + s.lastError;
+      if (st.exclude) text += ' · not stored (sync --exclude): ' + st.exclude;
       el.textContent = text;
       el.style.display = 'block';
     } catch (e) { /* keep the last status */ }

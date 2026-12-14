@@ -1,6 +1,6 @@
-# Postgres holding up to 90 days of audit logs. The password comes from the
-# "auditlog-db" secret (see README.md); the volume size is sized from a measured
-# day of a busy subaccount, see README.md before changing it.
+# Postgres holding 30 days of audit logs. The password comes from the
+# "auditlog-db" secret (see README.md); the volume is sized from a measured day of
+# a busy subaccount, see README.md before changing it.
 apiVersion: v1
 kind: Service
 metadata:
@@ -82,4 +82,4 @@ spec:
         accessModes: ["ReadWriteOnce"]
         resources:
           requests:
-            storage: 250Gi
+            storage: 30Gi # ~10 GB expected with the AUDITLOG_EXCLUDE of sync.yaml; 100Gi without it

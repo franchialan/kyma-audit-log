@@ -269,6 +269,7 @@ make compose-reset   # stop and delete the database
 | `AUDITLOG_PORT` | Port on your machine (published on `127.0.0.1` only) | `8080` |
 | `AUDITLOG_RETENTION_DAYS` | Days of audit logs kept in the database (1–90) | `7` |
 | `AUDITLOG_DB_PASSWORD` | Password of the local Postgres (only reachable by the auditlog containers) | `auditlog-local` |
+| `AUDITLOG_EXCLUDE` | Records not to store, see [Leaving out noise](#leaving-out-noise) | (store everything) |
 
 ```bash
 AUDITLOG_BINDING=$HOME/.config/auditlog/servicebinding.json AUDITLOG_PORT=3000 make compose-up
@@ -361,9 +362,9 @@ docker run --rm \
 Reading the API on demand works for short ranges, but a busy subaccount has about 15,000 records per hour, so a 2-day range takes 15–20 minutes to read and the dashboard can only hold 20,000 records. With a database, `auditlog sync` reads every record **once** and the dashboard queries Postgres:
 
 - no record limit: pages of 200, newest first, through the whole range
-- filters, search, sorting, and namespace/category counts answer in milliseconds (measured on one day of a busy subaccount, 362,000 records: first page 56 ms, a namespace 6–60 ms, counts for the whole day 131 ms)
+- filters, search, sorting, and namespace/category counts answer in well under a second, even over 30 days (measured below)
 - the API is read once instead of on every dashboard request. Reading audit logs creates audit log records itself (`data read event`, 17% of one sample), so this also keeps that noise down
-- the database can be shared by a team (see [Kyma](#run-on-kyma-90-days))
+- the database can be shared by a team (see [Kyma](#run-on-kyma-30-days))
 
 ```text
 auditlog sync   ──reads new records every 5 min──▶  Postgres  ◀──queries──  auditlog serve --db-url
@@ -372,7 +373,7 @@ auditlog sync   ──reads new records every 5 min──▶  Postgres  ◀─�
 
 **How the data is stored:** one row per record, keyed by `message_uuid` so overlapping reads never create duplicates. Each row keeps the original record and these extracted, indexed fields: time, category, namespace, user, verb (`create`, `patch`, `delete`, `data read event`, …), resource and subresource (`configmaps`, `serviceaccounts/token`, …), object name, request path, and response status. The search box uses Postgres full-text search on those fields and returns records containing every word, in any of them: on one real day, `update secrets northstar-system` found 588 records in 8 ms (583 are updates of Secrets in that namespace; the others matched a word in the request path). The table has one partition per day, so dropping days beyond the retention is instant.
 
-**Size and load time** (measured, busy subaccount): about 362,000 records and 1.2 GB per day, so about **8 GB for 7 days** and **106 GB for 90 days**. The first load reads 6-hour chunks in parallel: with the default 3 readers it got about 1,750 records per second (one reader: 710), so **about 25 minutes for 7 days** and **about 5 hours for 90 days**. It can be interrupted and resumes where it stopped. After that, each run only reads the last minutes.
+**Size and load time** (measured, busy subaccount): about 362,000 records and 1.2 GB per day, so about **8 GB for 7 days** and **36 GB for 30 days**; leaving out one noisy source brings that down to **2.4 GB** and **10 GB** (see [Leaving out noise](#leaving-out-noise)). The first load reads 6-hour chunks in parallel: with the default 3 readers it got about 1,750 records per second (one reader: 710), so **about 25 minutes for 7 days** and **about 1 hour 45 minutes for 30 days**. It can be interrupted and resumes where it stopped. After that, each run only reads the last minutes.
 
 **Run it:**
 
@@ -385,11 +386,30 @@ auditlog serve --db-url postgres://user:pass@localhost:5432/auditlog --sync   # 
 auditlog sync  --db-url postgres://user:pass@localhost:5432/auditlog          # sync only (e.g. a separate service)
 ```
 
-While the first load runs, the dashboard already works; a banner lists the parts of the range not loaded yet, and the newest days are loaded first. Without `--db-url`, `auditlog serve` reads the API on demand as before.
+While the first load runs, the dashboard already works; a banner lists the parts of the range not loaded yet, and the newest days are loaded first. The dashboard offers only the days the database keeps (`--retention-days` of the sync); for older dates it points to `auditlog get` or the dashboard without `--db-url`, which reads the API on demand as before (90 days).
 
-### Run on Kyma (90 days)
+**Query speed** (measured on 30 days, 2.3 million records): one namespace's first page 35–100 ms, sorted by user 0.3 s, namespace counts 0.4–0.6 s, full-text search 60–300 ms.
 
-`k8s/` has the manifests to run Postgres, sync with a **90-day** retention, and the dashboard in a Kyma cluster: `kubectl apply -k k8s/`. The dashboard is only reachable with `kubectl port-forward`, since it has no login. See [k8s/README.md](k8s/README.md) for the secrets, sizing, and steps.
+### Leaving out noise
+
+In one busy subaccount, **76% of all records** were permission checks (`create selfsubjectaccessreviews`) of Kyverno's cleanup controller: a few per second, all day, changing nothing. `--exclude` (or `$AUDITLOG_EXCLUDE`) keeps such records out of the database:
+
+```bash
+auditlog sync --exclude 'user=system:serviceaccount:*:kyverno-cleanup-controller,resource=selfsubjectaccessreviews'
+```
+
+Measured on one day: 368,000 records read, 89,000 stored, and **336 MB instead of 1.2 GB**. The sync still reads them from the API, so it takes as long.
+
+- A rule lists `field=value` conditions that must all match; `*` matches any text and an empty value matches an empty field (`namespace=` for cluster-wide calls). Give several rules with several `--exclude` flags or separated by `;`.
+- Fields: `user`, `namespace`, `verb`, `resource`, `subresource`, `name`, `category`, `tenant`, `status`.
+- Nothing is excluded by default. The dashboard's status line lists the rules in use, so the database isn't mistaken for the complete log; the excluded records stay in the Audit Log Service and `auditlog get` still reads them.
+- Rules apply to records synced from then on; records already stored stay until their day leaves the retention.
+
+To find the noisiest sources in your database: `select username, verb, resource, count(*) from audit_records group by 1, 2, 3 order by 4 desc limit 10`.
+
+### Run on Kyma (30 days)
+
+`k8s/` has the manifests to run Postgres, sync with a **30-day** retention (leaving out Kyverno's permission checks, ~10 GB), and the dashboard in a Kyma cluster: `kubectl apply -k k8s/`. The dashboard is only reachable with `kubectl port-forward`, since it has no login. See [k8s/README.md](k8s/README.md) for the secrets, sizing, and steps.
 
 ## Commands & Flags
 
@@ -437,6 +457,7 @@ Keep a Postgres database up to date with the audit logs.
 | `--interval` | How often to read new records | `5m` |
 | `--overlap` | Recent time re-read every run, for records the API publishes late | `15m` |
 | `--concurrency` | 6-hour chunks read in parallel during the initial load (the API allows 4–8 requests per second) | `3` |
+| `--exclude` | Don't store records matching `field=value[,field=value...]`; repeatable (see [Leaving out noise](#leaving-out-noise)) | `$AUDITLOG_EXCLUDE` |
 | `--once` | Sync once and exit | `false` |
 
 ### Global Flags
