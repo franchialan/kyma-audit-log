@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -35,10 +36,17 @@ func retryDelay(resp *http.Response, attempt int) time.Duration {
 // getWithRetry performs a GET and retries on HTTP 429 (rate limit) and 503
 // (unavailable). The API allows only a few requests per second, so large
 // ranges with many pages can hit the limit.
-func getWithRetry(client *http.Client, url string) (*http.Response, error) {
+func getWithRetry(ctx context.Context, client *http.Client, url string) (*http.Response, error) {
 	for attempt := 1; ; attempt++ {
-		resp, err := client.Get(url)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
+			return nil, fmt.Errorf("building request: %w", err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("making request: %w", err)
 		}
 		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
@@ -52,5 +60,8 @@ func getWithRetry(client *http.Client, url string) (*http.Response, error) {
 		fmt.Fprintf(os.Stderr, "API returned %d (%s), retrying in %s (attempt %d/%d)\n",
 			resp.StatusCode, http.StatusText(resp.StatusCode), delay, attempt, maxRetries)
 		sleepFunc(delay)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 }

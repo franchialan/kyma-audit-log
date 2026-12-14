@@ -114,6 +114,7 @@ func runServer(host string, port int, opts serverOptions) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		srv.Shutdown(ctx)
+		scans.stop()
 	}()
 
 	log.Printf("Audit Log Viewer running at %s (listening on %s)\n", dashboardURL(host, port), ln.Addr())
@@ -137,6 +138,8 @@ func newServeMux(opts serverOptions) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", dashboardHandler(opts))
 	mux.HandleFunc("/api/logs", handleAPILogs)
+	mux.HandleFunc("/api/scan", handleScanStart)
+	mux.HandleFunc("/api/scan/poll", handleScanPoll)
 	mux.HandleFunc("/api/logs/export", handleAPIExport)
 	return mux
 }
@@ -354,6 +357,7 @@ const dashboardTemplate = `<!DOCTYPE html>
   .loading .spinner { display: inline-block; width: 20px; height: 20px; border: 3px solid #cbd5e0; border-top-color: #3182ce; border-radius: 50%; animation: spin 0.8s linear infinite; margin-right: 8px; vertical-align: middle; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .empty { text-align: center; padding: 60px 32px; color: #a0aec0; font-size: 15px; }
+  .progress-line { margin-top: 16px; font-size: 12px; color: #4a5568; }
   .banner { margin-top: 16px; padding: 12px 16px; border-radius: 6px; background: #fffaf0; border: 1px solid #fbd38d; color: #7b341e; font-size: 13px; }
 
   .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 1000; justify-content: center; align-items: center; }
@@ -402,6 +406,7 @@ const dashboardTemplate = `<!DOCTYPE html>
 </div>
 
 <div class="container">
+  <div id="scanProgress" class="progress-line" style="display:none"></div>
   <div id="truncatedBanner" class="banner" style="display:none"></div>
   <div id="tableArea">
     <div class="empty">Click <strong>Fetch Logs</strong> or select a quick time range to load audit logs.</div>
@@ -422,10 +427,17 @@ let sortCol = -1, sortAsc = true;
 let searchIndex = [];
 // The table shows at most this many rows; search, filter, and sort use every loaded record.
 const MAX_RENDERED_ROWS = 2000;
-// Namespace the last fetch was limited to on the server ("" = all), and the namespace
-// counts of the last fetch over all namespaces, kept so the selector doesn't shrink.
+// Namespace the current fetch is limited to on the server ("" = all).
 let fetchedNamespace = '';
-let namespaceCounts = null;
+// Background scan of the range (see /api/scan): its id, how many of its records were
+// received, the latest poll, and namespace counts for every record read so far.
+let scanId = null;
+let scanOffset = 0;
+let scanState = null;
+let namespaceCounts = new Map();
+let tableBuilt = false;
+const POLL_MS = 1000;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Range passed via "auditlog serve --time-from/--time-to" (UTC, may be empty).
 const initialRange = { from: {{.TimeFrom}}, to: {{.TimeTo}} };
@@ -473,36 +485,98 @@ async function fetchLogs() {
   const timeTo = normalizeUTC(document.getElementById('timeTo').value);
   if (!confirmLargeRange(timeFrom, timeTo)) return;
 
-  const btn = document.getElementById('fetchBtn');
-  btn.disabled = true;
-  btn.textContent = 'Fetching...';
-
   const namespace = document.getElementById('namespaceFilter').value;
-  let url = '/api/logs?';
+  let url = '/api/scan?';
   if (timeFrom) url += 'time_from=' + encodeURIComponent(timeFrom) + '&';
   if (timeTo) url += 'time_to=' + encodeURIComponent(timeTo) + '&';
   if (namespace) url += 'namespace=' + encodeURIComponent(namespace) + '&';
   fetchedNamespace = namespace;
 
+  // A new fetch replaces the current one; the server cancels the old scan.
+  scanId = null;
+  allRecords = [];
+  searchIndex = [];
+  scanOffset = 0;
+  tableBuilt = false;
+  sortCol = -1;
+  sortAsc = true;
+  namespaceCounts = new Map();
   showTruncation(false);
-  document.getElementById('tableArea').innerHTML = '<div class="loading"><span class="spinner"></span>Fetching audit logs...</div>';
+  showScanProgress(null);
+  document.getElementById('tableArea').innerHTML = '<div class="loading"><span class="spinner"></span>Reading audit logs...</div>';
 
   try {
     const resp = await fetch(url);
-    if (!resp.ok) {
-      const err = await resp.json();
-      throw new Error(err.error || 'Request failed');
-    }
-    allRecords = await resp.json();
-    if (!allRecords) allRecords = [];
-    showTruncation(resp.headers.get('X-Auditlog-Truncated') === 'true', resp.headers.get('X-Auditlog-Limit'));
-    renderTable();
+    const status = await resp.json();
+    if (!resp.ok) throw new Error(status.error || 'Request failed');
+    scanId = status.id;
+    await followScan(status);
   } catch (e) {
-    document.getElementById('tableArea').innerHTML = '<div class="empty" style="color:#c53030">Error: ' + e.message + '</div>';
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Fetch Logs';
+    showScanProgress(null);
+    document.getElementById('tableArea').innerHTML = '<div class="empty" style="color:#c53030">Error: ' + esc(e.message) + '</div>';
   }
+}
+
+// followScan applies scan statuses until the scan ends or a newer fetch replaces it.
+async function followScan(status) {
+  const id = status.id;
+  for (;;) {
+    if (id !== scanId) return;
+    applyScanStatus(status);
+    if (status.state !== 'running') return;
+    await sleep(POLL_MS);
+    if (id !== scanId) return;
+    const resp = await fetch('/api/scan/poll?id=' + encodeURIComponent(id) + '&offset=' + scanOffset);
+    status = await resp.json();
+    if (!resp.ok) throw new Error(status.error || 'Request failed');
+  }
+}
+
+function applyScanStatus(status) {
+  scanState = status;
+  (status.records || []).forEach(r => {
+    allRecords.push(r);
+    searchIndex.push(JSON.stringify(r).toLowerCase());
+  });
+  scanOffset = status.next;
+  namespaceCounts = new Map(Object.entries(status.counts || {}));
+  if (status.state === 'error') throw new Error(status.error || 'Reading the audit logs failed');
+
+  if (allRecords.length > 0 || status.state !== 'running' || fetchedNamespace) {
+    if (!tableBuilt) renderTable();
+    else refreshTable();
+  } else {
+    document.getElementById('tableArea').innerHTML = '<div class="loading"><span class="spinner"></span>Reading audit logs... ' +
+      Math.round(status.progress * 100) + '% (' + status.scanned.toLocaleString('en-US') + ' records read)</div>';
+  }
+  showTruncation(status.truncated, status.limit);
+  showScanProgress(status);
+}
+
+function formatDuration(seconds) {
+  const s = Math.round(seconds);
+  return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
+}
+
+// showScanProgress tells how much of the range was read: namespace counts and, with
+// a namespace selected, its records keep growing until the whole range was read.
+function showScanProgress(status) {
+  const el = document.getElementById('scanProgress');
+  if (!status || status.state === 'canceled') {
+    el.style.display = 'none';
+    el.textContent = '';
+    return;
+  }
+  const fmt = n => n.toLocaleString('en-US');
+  if (status.state === 'running') {
+    el.textContent = 'Reading the whole range: ' + Math.round(status.progress * 100) + '% · ' + fmt(status.scanned) +
+      ' records read · ' + fmt(status.matched) + (fetchedNamespace ? ' in ' + namespaceLabel(fetchedNamespace) : ' loaded') +
+      ' · ' + formatDuration(status.elapsedSeconds) + '. Namespace counts update until the end of the range.';
+  } else {
+    el.textContent = 'Read the whole range: ' + fmt(status.scanned) + ' records in ' + formatDuration(status.elapsedSeconds) +
+      '. Namespace counts cover all of them.';
+  }
+  el.style.display = 'block';
 }
 
 function categoryClass(cat) {
@@ -529,12 +603,12 @@ function showTruncation(truncated, limit) {
     return;
   }
   const n = Number(limit).toLocaleString('en-US');
-  banner.textContent = fetchedNamespace
-    ? 'This namespace has more than ' + n + ' records in this range, so only the first ' + n +
-      ' were loaded to keep the browser responsive. Narrow the range, or use ⬇ CSV / ⬇ JSON to download all of them.'
-    : 'This range has more than ' + n + ' records, so only the first ' + n + ' were loaded to keep the browser ' +
-      'responsive, and namespace counts cover only those. Pick a namespace and click Fetch Logs to load only that ' +
-      'namespace, narrow the range, or use ⬇ CSV / ⬇ JSON to download all of them.';
+  banner.textContent = (fetchedNamespace
+    ? 'This namespace has more than ' + n + ' records in this range, so only the first ' + n + ' are shown'
+    : 'This range has more than ' + n + ' records, so only the first ' + n + ' are shown') +
+    ' to keep the browser responsive. Namespace counts still cover the whole range. ' +
+    (fetchedNamespace ? '' : 'Pick a namespace and click Fetch Logs to see only its records, ') +
+    'narrow the range, or use ⬇ CSV / ⬇ JSON to download all of them.';
   banner.style.display = 'block';
 }
 
@@ -542,40 +616,53 @@ function namespaceLabel(ns) {
   return ns === '-' ? '(no namespace)' : ns;
 }
 
-// updateNamespaceOptions lists namespaces by record count; after a fetch limited to
-// one namespace it keeps the list from the last fetch over all namespaces.
+// updateNamespaceOptions lists every namespace read so far in the range by record
+// count, with records without a namespace last.
 function updateNamespaceOptions() {
   const select = document.getElementById('namespaceFilter');
   const selected = select.value;
-  if (!fetchedNamespace) {
-    namespaceCounts = new Map();
-    allRecords.forEach(r => {
-      const ns = r.namespace || '-';
-      namespaceCounts.set(ns, (namespaceCounts.get(ns) || 0) + 1);
-    });
-  }
-  const entries = [...(namespaceCounts || new Map()).entries()]
+  const entries = [...namespaceCounts.entries()]
     .sort((a, b) => (a[0] === '-') - (b[0] === '-') || b[1] - a[1] || a[0].localeCompare(b[0]));
-  if (selected && !entries.some(e => e[0] === selected)) entries.push([selected, allRecords.length]);
-  select.innerHTML = '<option value="">All namespaces</option>';
+  if (selected && !namespaceCounts.has(selected)) entries.push([selected, 0]);
+  const running = scanState && scanState.state === 'running';
+  select.innerHTML = '<option value="">All namespaces' +
+    (running ? ' (counting… ' + Math.round(scanState.progress * 100) + '%)' : '') + '</option>';
   entries.forEach(([ns, count]) => {
     const opt = document.createElement('option');
     opt.value = ns;
-    opt.textContent = namespaceLabel(ns) + ' (' + count.toLocaleString('en-US') + ')';
+    opt.textContent = namespaceLabel(ns) + ' (' + count.toLocaleString('en-US') + (running ? '+' : '') + ')';
     select.appendChild(opt);
   });
   select.value = selected;
 }
 
+function updateCategoryOptions() {
+  const select = document.getElementById('categoryFilter');
+  const selected = select.value;
+  const cats = [...new Set(allRecords.map(r => r.category))].sort();
+  select.innerHTML = '<option value="">All categories</option>';
+  cats.forEach(c => {
+    const opt = document.createElement('option');
+    opt.value = c; opt.textContent = c;
+    select.appendChild(opt);
+  });
+  select.value = selected;
+}
+
+// renderTable builds the toolbar and the table (or the empty message) once per fetch;
+// refreshTable updates them as the scan delivers more records.
 function renderTable() {
   if (allRecords.length === 0) {
+    const running = scanState && scanState.state === 'running';
     if (fetchedNamespace) {
       updateNamespaceOptions();
       document.getElementById('toolbar').style.display = 'flex';
       document.getElementById('stats').textContent = '';
-      document.getElementById('tableArea').innerHTML = '<div class="empty">No records in namespace <strong>' +
-        esc(namespaceLabel(fetchedNamespace)) + '</strong> for the selected time range. Pick another namespace, ' +
-        'or All namespaces, and click Fetch Logs.</div>';
+      document.getElementById('tableArea').innerHTML = running
+        ? '<div class="loading"><span class="spinner"></span>Looking for records in namespace <strong>' +
+          esc(namespaceLabel(fetchedNamespace)) + '</strong>...</div>'
+        : '<div class="empty">No records in namespace <strong>' + esc(namespaceLabel(fetchedNamespace)) +
+          '</strong> for the selected time range. Pick another namespace, or All namespaces, and click Fetch Logs.</div>';
       return;
     }
     document.getElementById('tableArea').innerHTML = '<div class="empty">No records found for the selected time range.</div>';
@@ -583,20 +670,7 @@ function renderTable() {
     return;
   }
 
-  searchIndex = allRecords.map(r => JSON.stringify(r).toLowerCase());
-  sortCol = -1;
-  sortAsc = true;
-
-  // Populate category filter
-  const cats = [...new Set(allRecords.map(r => r.category))].sort();
-  const catFilter = document.getElementById('categoryFilter');
-  catFilter.innerHTML = '<option value="">All categories</option>';
-  cats.forEach(c => {
-    const opt = document.createElement('option');
-    opt.value = c; opt.textContent = c;
-    catFilter.appendChild(opt);
-  });
-
+  updateCategoryOptions();
   updateNamespaceOptions();
   document.getElementById('toolbar').style.display = 'flex';
 
@@ -607,6 +681,13 @@ function renderTable() {
   });
   html += '</tr></thead><tbody id="logBody"></tbody></table>';
   document.getElementById('tableArea').innerHTML = html;
+  tableBuilt = true;
+  applyView();
+}
+
+function refreshTable() {
+  updateCategoryOptions();
+  updateNamespaceOptions();
   applyView();
 }
 

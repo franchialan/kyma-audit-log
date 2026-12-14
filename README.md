@@ -400,7 +400,8 @@ The web UI at **http://localhost:8080** provides:
 - 🚀 **Pre-filled range** — Start with `auditlog serve --time-from ... --time-to ...` to open with that range loaded
 - 🔍 **Full-text search** — Filters across all fields in real time
 - 🏷️ **Category filter** — Dropdown auto-populated from results
-- 🗂️ **Namespace filter** — Namespace column and a dropdown with the record count of each namespace, plus "(no namespace)". Picking one filters the loaded records at once; clicking **Fetch Logs** with a namespace selected loads only that namespace from the server, so the 20,000-record cap counts only its records. ⬇ CSV / ⬇ JSON download only the selected namespace (`audit-logs-<namespace>.csv`)
+- 🗂️ **Namespace filter** — Namespace column and a dropdown with the record count of each namespace in **the whole range**, plus "(no namespace)". Picking one filters the loaded records at once; clicking **Fetch Logs** with a namespace selected loads only that namespace, so the 20,000-record cap counts only its records. ⬇ CSV / ⬇ JSON download only the selected namespace (`audit-logs-<namespace>.csv`)
+- ⏳ **Background reading** — **Fetch Logs** reads the range in the background: records show up within seconds and the table grows as they arrive, while namespace counts keep growing (`counting… 35%`) until the end of the range. The API can't count by namespace, so this means reading every record: about 700 records per second, so roughly 1.5 minutes for 4 busy hours and 15–20 minutes for 2 days. Clicking **Fetch Logs** again cancels the running read
 - ⇅ **Sortable columns** — Click any column header
 - 📋 **Message detail** — Click to expand full JSON in a modal
 - ⬇ **Export** — Download as JSON or CSV directly from the browser
@@ -412,6 +413,8 @@ The web UI at **http://localhost:8080** provides:
 | `GET /` | Web dashboard |
 | `GET /api/logs?time_from=...&time_to=...&namespace=...` | Returns logs as JSON, each with a `namespace` field, at most 20,000 matching records (`namespace` is optional, repeatable, `-` = none); `X-Auditlog-Truncated: true` when the range has more |
 | `GET /api/logs/export?format=json&time_from=...&time_to=...&namespace=...` | Download as JSON file (records as the API returns them) |
+| `GET /api/scan?time_from=...&time_to=...&namespace=...` | Starts reading the range in the background (used by the dashboard); returns the scan status with its `id`. A new scan cancels the running one |
+| `GET /api/scan/poll?id=...&offset=...` | Scan status: `state`, `progress` (0–1), `scanned`, `counts` per namespace over everything read so far, and the `records` after `offset` (at most 20,000 in total) |
 | `GET /api/logs/export?format=csv&time_from=...&time_to=...` | Download as CSV file (every record in the range) |
 
 ---
@@ -532,6 +535,7 @@ auditlog v1.0.6 (commit: 6e04018, built: 2026-12-13T19:42:15Z)
 - The service returns up to 500 records per page. The tool follows pagination automatically so you always get the full result.
 - Logs are not immediately available after an event occurs — there may be a short delay before they appear.
 - The API rate limit is 4–8 requests per second, depending on your region. Requests rejected with HTTP 429 (rate limit) or 503 are retried up to 5 times, waiting for `Retry-After` when the API sends it, otherwise 1, 2, 4, 8, and 16 seconds.
+- Listing every namespace of a range means reading the whole range, because the API can't filter or count by namespace. The dashboard does it in the background (about 700 records per second in a busy subaccount, so 15–20 minutes for 2 days) and shows records from the first seconds.
 - Without a start time the range is the last hour. Busy subaccounts produce more than 10,000 records per hour (roughly 55 MB of JSON), so ranges longer than a day print a warning in the terminal and ask for confirmation in the dashboard.
 - The dashboard uses your credentials and shows audit logs, so `auditlog serve`, `brew services`, and `docker compose` only accept connections from this machine (`127.0.0.1`).
 - The Docker image is ~18 MB (multi-stage build, Alpine-based, non-root user).

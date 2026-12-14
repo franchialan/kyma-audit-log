@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -224,41 +225,65 @@ func fetchAll(client *http.Client, timeFrom, timeTo string) ([]json.RawMessage, 
 	return records, err
 }
 
+// errStopPaging ends forEachPage early without an error.
+var errStopPaging = errors.New("stop paging")
+
+// forEachPage requests every page of the range in API order (oldest first) and
+// calls fn with its records; hasMore reports whether more pages follow. fn can
+// return errStopPaging to stop. Cancelling ctx stops between pages.
+func forEachPage(ctx context.Context, client *http.Client, timeFrom, timeTo string, fn func(page []json.RawMessage, hasMore bool) error) error {
+	baseURL := config.serviceBinding.URL + "/auditlog/v2/auditlogrecords"
+	handle := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pageURL, err := buildURL(baseURL, timeFrom, timeTo, handle)
+		if err != nil {
+			return fmt.Errorf("building request URL: %w", err)
+		}
+
+		resp, err := getWithRetry(ctx, client, pageURL)
+		if err != nil {
+			return err
+		}
+
+		body, err := readResponse(resp)
+		resp.Body.Close()
+		if err != nil {
+			return err
+		}
+
+		var pageRecords []json.RawMessage
+		if err := json.Unmarshal(body, &pageRecords); err != nil {
+			return fmt.Errorf("parsing page response: %w", err)
+		}
+
+		handle = extractHandle(resp.Header.Get("Paging"))
+		if err := fn(pageRecords, handle != ""); err != nil {
+			if errors.Is(err, errStopPaging) {
+				return nil
+			}
+			return err
+		}
+		if handle == "" {
+			return nil
+		}
+	}
+}
+
 // fetchRecords retrieves pages until there are no more or, when limit > 0, until
 // limit matching records were collected; truncated reports whether records were
 // left out. With an active namespace filter only matching records are kept (the
 // API can't filter by namespace), and counts holds every namespace seen.
 func fetchRecords(client *http.Client, timeFrom, timeTo string, limit int, filter namespaceFilter) (records []json.RawMessage, truncated bool, counts namespaceCounts, err error) {
-	baseURL := config.serviceBinding.URL + "/auditlog/v2/auditlogrecords"
-	handle := ""
 	var allRecords []json.RawMessage
 	page, fetched := 0, 0
 	if filter.active() {
 		counts = namespaceCounts{}
 	}
 
-	for {
-		pageURL, err := buildURL(baseURL, timeFrom, timeTo, handle)
-		if err != nil {
-			return nil, false, nil, fmt.Errorf("building request URL: %w", err)
-		}
-
-		resp, err := getWithRetry(client, pageURL)
-		if err != nil {
-			return nil, false, nil, err
-		}
-
-		body, err := readResponse(resp)
-		resp.Body.Close()
-		if err != nil {
-			return nil, false, nil, err
-		}
-
-		var pageRecords []json.RawMessage
-		if err := json.Unmarshal(body, &pageRecords); err != nil {
-			return nil, false, nil, fmt.Errorf("parsing page response: %w", err)
-		}
-
+	err = forEachPage(context.Background(), client, timeFrom, timeTo, func(pageRecords []json.RawMessage, hasMore bool) error {
 		fetched += len(pageRecords)
 		if filter.active() {
 			for _, rec := range pageRecords {
@@ -278,17 +303,17 @@ func fetchRecords(client *http.Client, timeFrom, timeTo string, limit int, filte
 			fmt.Fprintf(os.Stderr, "Fetched page %d (%d records so far)\n", page, len(allRecords))
 		}
 
-		handle = extractHandle(resp.Header.Get("Paging"))
 		if limit > 0 && len(allRecords) >= limit {
-			truncated = len(allRecords) > limit || handle != ""
-			return allRecords[:limit], truncated, counts, nil
+			truncated = len(allRecords) > limit || hasMore
+			allRecords = allRecords[:limit]
+			return errStopPaging
 		}
-		if handle == "" {
-			break
-		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, nil, err
 	}
-
-	return allRecords, false, counts, nil
+	return allRecords, truncated, counts, nil
 }
 
 // fetchAllPages retrieves all pages of audit log records, following the server-side
@@ -303,7 +328,7 @@ func fetchAllPages(client *http.Client, timeFrom, timeTo string) error {
 			return fmt.Errorf("building request URL: %w", err)
 		}
 
-		resp, err := getWithRetry(client, pageURL)
+		resp, err := getWithRetry(context.Background(), client, pageURL)
 		if err != nil {
 			return err
 		}

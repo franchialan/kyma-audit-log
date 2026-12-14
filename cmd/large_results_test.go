@@ -196,7 +196,7 @@ func TestDashboard_CapsRenderedRows(t *testing.T) {
 	if !regexp.MustCompile(`const MAX_RENDERED_ROWS = 2000;`).MatchString(body) {
 		t.Error("dashboard should cap rendered rows at 2000")
 	}
-	for _, want := range []string{`id="truncatedBanner"`, "X-Auditlog-Truncated", "function applyView()"} {
+	for _, want := range []string{`id="truncatedBanner"`, "showTruncation(status.truncated, status.limit);", "function applyView()"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("dashboard should contain %q", want)
 		}
