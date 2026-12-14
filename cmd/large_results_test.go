@@ -57,7 +57,7 @@ func TestFetchRecords_Limit(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			srv, calls := pagedAPI(t, 4, 3)
-			records, truncated, err := fetchRecords(srv.Client(), "", "", tt.limit)
+			records, truncated, _, err := fetchRecords(srv.Client(), "", "", tt.limit, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -139,11 +139,11 @@ func TestAPIExport_CSVKeepsQuotedMessagesIntact(t *testing.T) {
 		t.Fatalf("download is not valid CSV: %v", err)
 	}
 	want := newTestRecord("audit.configuration", "2026-12-13T11:00:00.000Z")
-	if len(rows) != 3 || len(rows[1]) != 11 {
-		t.Fatalf("rows = %d, columns = %d; want 3 rows of 11 columns", len(rows), len(rows[1]))
+	if len(rows) != 3 || len(rows[1]) != 12 {
+		t.Fatalf("rows = %d, columns = %d; want 3 rows of 12 columns", len(rows), len(rows[1]))
 	}
-	if rows[1][10] != want.Message || rows[1][7] != want.User {
-		t.Errorf("message/user changed in the CSV:\n got  %q\n want %q", rows[1][10], want.Message)
+	if rows[0][11] != "message" || rows[1][11] != want.Message || rows[1][7] != want.User {
+		t.Errorf("message/user changed in the CSV:\n got  %q\n want %q", rows[1][11], want.Message)
 	}
 	if !strings.Contains(want.Message, `"`) {
 		t.Fatal("test record should contain quotes to be meaningful")

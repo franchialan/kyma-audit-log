@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -24,6 +25,8 @@ type auditRecord struct {
 	Category       string `json:"category"`
 	FormatVersion  string `json:"format_version"`
 	Message        string `json:"message"`
+	// Namespace is derived from Message (see messageNamespace), not sent by the API.
+	Namespace string `json:"-"`
 }
 
 // supportedFormats lists the valid --format values.
@@ -81,7 +84,7 @@ func writeCSVRecords(out io.Writer, records []json.RawMessage) error {
 	headers := []string{
 		"message_uuid", "time", "tenant", "org_id", "space_id",
 		"app_or_service_id", "als_service_id", "user", "category",
-		"format_version", "message",
+		"namespace", "format_version", "message",
 	}
 	if err := w.Write(headers); err != nil {
 		return fmt.Errorf("writing CSV headers: %w", err)
@@ -95,7 +98,7 @@ func writeCSVRecords(out io.Writer, records []json.RawMessage) error {
 		row := []string{
 			r.MessageUUID, r.Time, r.Tenant, r.OrgID, r.SpaceID,
 			r.AppOrServiceID, r.AlsServiceID, r.User, r.Category,
-			r.FormatVersion, r.Message,
+			messageNamespace(r.Message), r.FormatVersion, r.Message,
 		}
 		if err := w.Write(row); err != nil {
 			return fmt.Errorf("writing CSV row: %w", err)
@@ -117,6 +120,7 @@ func exportHTML(records []json.RawMessage, outputFile string) error {
 		if err := json.Unmarshal(raw, &r); err != nil {
 			return fmt.Errorf("parsing record: %w", err)
 		}
+		r.Namespace = messageNamespace(r.Message)
 		parsed = append(parsed, r)
 	}
 
@@ -137,12 +141,45 @@ func exportHTML(records []json.RawMessage, outputFile string) error {
 	data := struct {
 		Records    []auditRecord
 		TotalCount int
+		Namespaces []namespaceOption
 	}{
 		Records:    parsed,
 		TotalCount: len(parsed),
+		Namespaces: namespaceOptions(parsed),
 	}
 
 	return tmpl.Execute(f, data)
+}
+
+// namespaceOption is an entry of the report's namespace filter.
+type namespaceOption struct {
+	Value, Label string
+	Count        int
+}
+
+// namespaceOptions lists the namespaces in records, most frequent first; records
+// without a namespace come last as "(no namespace)".
+func namespaceOptions(records []auditRecord) []namespaceOption {
+	counts := map[string]int{}
+	for _, r := range records {
+		counts[r.Namespace]++
+	}
+	var opts []namespaceOption
+	for ns, n := range counts {
+		if ns != "" {
+			opts = append(opts, namespaceOption{Value: ns, Label: ns, Count: n})
+		}
+	}
+	sort.Slice(opts, func(i, j int) bool {
+		if opts[i].Count != opts[j].Count {
+			return opts[i].Count > opts[j].Count
+		}
+		return opts[i].Label < opts[j].Label
+	})
+	if n := counts[""]; n > 0 {
+		opts = append(opts, namespaceOption{Value: noNamespace, Label: "(no namespace)", Count: n})
+	}
+	return opts
 }
 
 const htmlTemplate = `<!DOCTYPE html>
@@ -207,6 +244,11 @@ const htmlTemplate = `<!DOCTYPE html>
     <option value="audit.data-access">data-access</option>
     <option value="audit.data-modification">data-modification</option>
   </select>
+  <select id="namespaceFilter" onchange="filterTable()">
+    <option value="">All namespaces</option>
+    {{range .Namespaces}}<option value="{{.Value}}">{{.Label}} ({{.Count}})</option>
+    {{end}}
+  </select>
   <div class="stats" id="stats">Showing {{.TotalCount}} of {{.TotalCount}} records</div>
 </div>
 
@@ -216,17 +258,19 @@ const htmlTemplate = `<!DOCTYPE html>
     <tr>
       <th onclick="sortTable(0)">Time <span class="sort-icon">⇅</span></th>
       <th onclick="sortTable(1)">Category <span class="sort-icon">⇅</span></th>
-      <th onclick="sortTable(2)">User <span class="sort-icon">⇅</span></th>
-      <th onclick="sortTable(3)">Tenant <span class="sort-icon">⇅</span></th>
-      <th onclick="sortTable(4)">Message UUID <span class="sort-icon">⇅</span></th>
-      <th onclick="sortTable(5)">Message <span class="sort-icon">⇅</span></th>
+      <th onclick="sortTable(2)">Namespace <span class="sort-icon">⇅</span></th>
+      <th onclick="sortTable(3)">User <span class="sort-icon">⇅</span></th>
+      <th onclick="sortTable(4)">Tenant <span class="sort-icon">⇅</span></th>
+      <th onclick="sortTable(5)">Message UUID <span class="sort-icon">⇅</span></th>
+      <th onclick="sortTable(6)">Message <span class="sort-icon">⇅</span></th>
     </tr>
   </thead>
   <tbody>
     {{range .Records}}
-    <tr>
+    <tr data-ns="{{.Namespace}}">
       <td style="white-space:nowrap">{{.Time}}</td>
       <td>{{.Category | categoryBadge}}</td>
+      <td>{{if .Namespace}}{{.Namespace}}{{else}}<span style="color:#a0aec0">—</span>{{end}}</td>
       <td class="user-cell" title="{{.User}}">{{.User | shortUser}}</td>
       <td>{{.Tenant}}</td>
       <td style="font-family:monospace;font-size:11px">{{.MessageUUID}}</td>
@@ -248,6 +292,7 @@ const htmlTemplate = `<!DOCTYPE html>
 function filterTable() {
   const search = document.getElementById('search').value.toLowerCase();
   const category = document.getElementById('categoryFilter').value;
+  const namespace = document.getElementById('namespaceFilter').value;
   const rows = document.querySelectorAll('#logTable tbody tr');
   let visible = 0;
 
@@ -256,7 +301,9 @@ function filterTable() {
     const cat = row.cells[1].textContent.trim();
     const matchSearch = !search || text.includes(search);
     const matchCategory = !category || cat === category;
-    const show = matchSearch && matchCategory;
+    // "-" selects records without a namespace
+    const matchNamespace = !namespace || row.dataset.ns === (namespace === '-' ? '' : namespace);
+    const show = matchSearch && matchCategory && matchNamespace;
     row.classList.toggle('hidden', !show);
     if (show) visible++;
   });

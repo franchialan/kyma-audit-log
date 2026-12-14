@@ -212,7 +212,7 @@ func TestFetchAndExport_SinglePage(t *testing.T) {
 	config.serviceBinding.URL = server.URL
 
 	outputFile := t.TempDir() + "/export.json"
-	if err := fetchAndExport(server.Client(), "2024-01-01T00:00:00", "2024-01-31T23:59:59", outputFile, "json"); err != nil {
+	if err := fetchAndExport(server.Client(), "2024-01-01T00:00:00", "2024-01-31T23:59:59", outputFile, "json", nil); err != nil {
 		t.Fatalf("fetchAndExport returned error: %v", err)
 	}
 
@@ -256,7 +256,7 @@ func TestFetchAndExport_Pagination(t *testing.T) {
 	config.serviceBinding.URL = server.URL
 
 	outputFile := t.TempDir() + "/export-paged.json"
-	if err := fetchAndExport(server.Client(), "2024-01-01T00:00:00", "2024-01-31T23:59:59", outputFile, "json"); err != nil {
+	if err := fetchAndExport(server.Client(), "2024-01-01T00:00:00", "2024-01-31T23:59:59", outputFile, "json", nil); err != nil {
 		t.Fatalf("fetchAndExport returned error: %v", err)
 	}
 

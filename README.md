@@ -8,8 +8,8 @@ A CLI and web server to retrieve and browse audit logs from the [SAP Audit Log S
 
 The SAP Audit Log Service keeps the audit trail of a BTP subaccount for 90 days: security events (logins, token issuance), configuration changes (for example, Kubernetes API calls in Kyma clusters), and data access or modification. The only way to read it is the Audit Log Retrieval API, which needs OAuth credentials and returns at most 500 records per page. `auditlog` takes care of that:
 
-- **`auditlog get`** — fetches a time range (asked in the terminal, or passed as flags), follows every page, and saves a single JSON, CSV, or HTML file. Retries when the API rate-limits requests.
-- **`auditlog serve`** — a local web dashboard at http://localhost:8080 to pick a range, search, filter by category, sort, and download CSV or JSON. Runs in the background with `brew services` or `docker compose`.
+- **`auditlog get`** — fetches a time range (asked in the terminal, or passed as flags), follows every page, keeps only the Kubernetes namespaces you ask for (`--namespace`), and saves a single JSON, CSV, or HTML file. Retries when the API rate-limits requests.
+- **`auditlog serve`** — a local web dashboard at http://localhost:8080 to pick a range, search, filter by category or namespace, sort, and download CSV or JSON. Runs in the background with `brew services` or `docker compose`.
 
 It is meant for developers and operators who need to find out what happened in a subaccount ("who changed this?", "which service account called that API?"), or who need to hand an export to security or compliance teams.
 
@@ -161,6 +161,29 @@ Exported 192 records to report.html (html)
 
 When the flags are given, or when the command does not run in a terminal (scripts, cron, CI), it never asks.
 
+### Filter by Kubernetes namespace
+
+Kubernetes audit records carry the namespace of the call (`objectRef.Namespace`, the same value as `/namespaces/<name>/` in the request URI). Use `--namespace` (`-n`) to keep only those namespaces instead of getting every namespace together in one file:
+
+```bash
+auditlog get -n tmlp -o tmlp.json                            # one namespace
+auditlog get -n northstar,northstar-system -o northstar.csv  # several (or repeat -n)
+auditlog get -n - -o cluster-scoped.csv                      # records without a namespace
+```
+
+```text
+Exported 15 records to tmlp.json (json)
+Kept 15 of 3207 records (namespaces: tmlp)
+```
+
+Records without a namespace are cluster-scoped calls (node status updates, permission checks) and events that are not Kubernetes calls, such as security events. In a busy subaccount they can be most of the traffic: in one 15-minute sample, 2,815 of 3,207 records had no namespace. When nothing matches, `auditlog` lists the namespaces it found in the range:
+
+```text
+No records in tmlp among 3207 records. Namespaces in this range: kyma-system 325, northstar 18, northstar-system 18, tmlp 15, northstar-unstable 13, istio-system 3, (no namespace: -) 2815
+```
+
+The Audit Log API can't filter by namespace, so the whole range is still fetched; only the output is filtered. CSV and HTML exports have a `namespace` column, and the HTML report has a namespace filter. JSON exports keep the records exactly as the API returns them.
+
 ### CLI Examples
 
 ```bash
@@ -191,6 +214,9 @@ go run main.go get \
   --time-from 2026-11-10T00:00:00 \
   --time-to 2026-11-11T23:59:59 \
   -o report.html
+
+# Only one Kubernetes namespace (repeat -n or use commas for several; "-" = no namespace)
+go run main.go get -n tmlp -o tmlp.json
 
 # Use a different binding file
 go run main.go get -b /path/to/other-binding.json
@@ -337,6 +363,7 @@ Fetch audit log records from the API.
 |---|---|---|
 | `--time-from` | Start of the time range (UTC, format: `2006-01-02T15:04:05`), within the last 90 days | Asked in a terminal; otherwise 1 hour before `--time-to` |
 | `--time-to` | End of the time range (UTC) | Asked in a terminal; otherwise now |
+| `--namespace` / `-n` | Keep only these Kubernetes namespaces (repeatable or comma-separated; `-` = records without a namespace) | _(all)_ |
 | `--output` / `-o` | Export records to a file (.json, .csv, .html) | _(stdout)_ |
 | `--format` / `-f` | Output format: `json`, `csv`, or `html` | Auto-detected from extension |
 
@@ -373,6 +400,7 @@ The web UI at **http://localhost:8080** provides:
 - 🚀 **Pre-filled range** — Start with `auditlog serve --time-from ... --time-to ...` to open with that range loaded
 - 🔍 **Full-text search** — Filters across all fields in real time
 - 🏷️ **Category filter** — Dropdown auto-populated from results
+- 🗂️ **Namespace filter** — Namespace column and a dropdown with the record count of each namespace, plus "(no namespace)". Picking one filters the loaded records at once; clicking **Fetch Logs** with a namespace selected loads only that namespace from the server, so the 20,000-record cap counts only its records. ⬇ CSV / ⬇ JSON download only the selected namespace (`audit-logs-<namespace>.csv`)
 - ⇅ **Sortable columns** — Click any column header
 - 📋 **Message detail** — Click to expand full JSON in a modal
 - ⬇ **Export** — Download as JSON or CSV directly from the browser
@@ -382,8 +410,8 @@ The web UI at **http://localhost:8080** provides:
 | Endpoint | Description |
 |---|---|
 | `GET /` | Web dashboard |
-| `GET /api/logs?time_from=...&time_to=...` | Returns logs as JSON, at most 20,000 records; `X-Auditlog-Truncated: true` when the range has more |
-| `GET /api/logs/export?format=json&time_from=...&time_to=...` | Download as JSON file |
+| `GET /api/logs?time_from=...&time_to=...&namespace=...` | Returns logs as JSON, each with a `namespace` field, at most 20,000 matching records (`namespace` is optional, repeatable, `-` = none); `X-Auditlog-Truncated: true` when the range has more |
+| `GET /api/logs/export?format=json&time_from=...&time_to=...&namespace=...` | Download as JSON file (records as the API returns them) |
 | `GET /api/logs/export?format=csv&time_from=...&time_to=...` | Download as CSV file (every record in the range) |
 
 ---
@@ -393,7 +421,7 @@ The web UI at **http://localhost:8080** provides:
 | Format | Extension | Description |
 |--------|-----------|-------------|
 | **JSON** | `.json` | Pretty-printed JSON array — default format |
-| **CSV** | `.csv` | Comma-separated values — opens in Excel, Google Sheets, etc. |
+| **CSV** | `.csv` | Comma-separated values — opens in Excel, Google Sheets, etc. Includes a `namespace` column |
 | **HTML** | `.html` | Interactive report — sortable columns, search, category filter, click-to-expand messages |
 
 > **Large ranges:** prefer CSV or JSON. In a busy subaccount one hour can hold more than 10,000 records; a 20-day HTML report of about 250,000 records came out at 1.1 GB, too big for a browser to open. `auditlog get` prints a warning with the file size when an HTML report has more than 20,000 records.

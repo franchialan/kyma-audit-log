@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -168,12 +169,16 @@ var clientFactory = func() (*http.Client, error) {
 // the default one-hour range still fits. Downloads via /api/logs/export are not capped.
 var maxDashboardRecords = 20000
 
-// handleAPILogs returns audit log records as JSON, at most maxDashboardRecords.
-// When the range holds more, the response carries X-Auditlog-Truncated: true and
-// X-Auditlog-Limit. Query params: time_from, time_to (optional).
+// handleAPILogs returns audit log records as JSON, at most maxDashboardRecords, each
+// with an added "namespace" field ("" when it has none). When the range holds more,
+// the response carries X-Auditlog-Truncated: true and X-Auditlog-Limit.
+// Query params: time_from, time_to, namespace (repeatable or comma-separated; "-"
+// selects records without a namespace). The namespace filter is applied while
+// fetching, so the cap counts only matching records.
 func handleAPILogs(w http.ResponseWriter, r *http.Request) {
 	timeFrom := r.URL.Query().Get("time_from")
 	timeTo := r.URL.Query().Get("time_to")
+	filter := newNamespaceFilter(r.URL.Query()["namespace"])
 	if err := validateTimeRange(timeFrom, timeTo, nowFunc()); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -186,7 +191,7 @@ func handleAPILogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	records, truncated, err := fetchRecords(client, timeFrom, timeTo, maxDashboardRecords)
+	records, truncated, _, err := fetchRecords(client, timeFrom, timeTo, maxDashboardRecords, filter)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "failed to fetch audit logs: "+err.Error())
 		return
@@ -198,14 +203,40 @@ func handleAPILogs(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Auditlog-Truncated", "true")
 		log.Printf("Dashboard request %s → %s truncated to %d records\n", timeFrom, orDefault(timeTo, "now"), maxDashboardRecords)
 	}
-	json.NewEncoder(w).Encode(records)
+	json.NewEncoder(w).Encode(withNamespace(records))
 }
 
-// handleAPIExport returns audit log records in the requested format.
-// Query params: time_from, time_to, format (json|csv).
+// withNamespace adds a "namespace" field to each record for the dashboard, so the
+// browser doesn't need to parse the nested message JSON. It prepends the field to
+// the raw object instead of decoding and re-encoding every record.
+func withNamespace(records []json.RawMessage) []json.RawMessage {
+	out := make([]json.RawMessage, len(records))
+	for i, rec := range records {
+		trimmed := bytes.TrimSpace(rec)
+		if len(trimmed) < 2 || trimmed[0] != '{' {
+			out[i] = rec
+			continue
+		}
+		ns, _ := json.Marshal(recordNamespace(rec))
+		rest := bytes.TrimSpace(trimmed[1:])
+		buf := make([]byte, 0, len(trimmed)+len(ns)+16)
+		buf = append(buf, `{"namespace":`...)
+		buf = append(buf, ns...)
+		if len(rest) > 0 && rest[0] != '}' {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, rest...)
+		out[i] = buf
+	}
+	return out
+}
+
+// handleAPIExport returns every matching audit log record in the requested format.
+// Query params: time_from, time_to, format (json|csv), namespace (as for /api/logs).
 func handleAPIExport(w http.ResponseWriter, r *http.Request) {
 	timeFrom := r.URL.Query().Get("time_from")
 	timeTo := r.URL.Query().Get("time_to")
+	filter := newNamespaceFilter(r.URL.Query()["namespace"])
 	format := strings.ToLower(r.URL.Query().Get("format"))
 	if format == "" {
 		format = "json"
@@ -222,20 +253,33 @@ func handleAPIExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	records, err := fetchAll(client, timeFrom, timeTo)
+	records, _, _, err := fetchRecords(client, timeFrom, timeTo, 0, filter)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "failed to fetch audit logs: "+err.Error())
 		return
+	}
+	if records == nil {
+		records = []json.RawMessage{}
+	}
+
+	filename := "audit-logs"
+	if len(filter) == 1 {
+		for ns := range filter {
+			if ns == noNamespace {
+				ns = "no-namespace"
+			}
+			filename += "-" + ns
+		}
 	}
 
 	switch format {
 	case "csv":
 		w.Header().Set("Content-Type", "text/csv")
-		w.Header().Set("Content-Disposition", "attachment; filename=audit-logs.csv")
+		w.Header().Set("Content-Disposition", "attachment; filename="+filename+".csv")
 		writeCSV(w, records)
 	default:
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Disposition", "attachment; filename=audit-logs.json")
+		w.Header().Set("Content-Disposition", "attachment; filename="+filename+".json")
 		data, _ := json.MarshalIndent(records, "", "\t")
 		w.Write(data)
 	}
@@ -351,6 +395,9 @@ const dashboardTemplate = `<!DOCTYPE html>
   <select id="categoryFilter" onchange="filterTable()">
     <option value="">All categories</option>
   </select>
+  <select id="namespaceFilter" onchange="filterTable()" title="Filters the loaded records; click Fetch Logs to load only this namespace">
+    <option value="">All namespaces</option>
+  </select>
   <div class="stats" id="stats"></div>
 </div>
 
@@ -375,6 +422,10 @@ let sortCol = -1, sortAsc = true;
 let searchIndex = [];
 // The table shows at most this many rows; search, filter, and sort use every loaded record.
 const MAX_RENDERED_ROWS = 2000;
+// Namespace the last fetch was limited to on the server ("" = all), and the namespace
+// counts of the last fetch over all namespaces, kept so the selector doesn't shrink.
+let fetchedNamespace = '';
+let namespaceCounts = null;
 
 // Range passed via "auditlog serve --time-from/--time-to" (UTC, may be empty).
 const initialRange = { from: {{.TimeFrom}}, to: {{.TimeTo}} };
@@ -426,9 +477,12 @@ async function fetchLogs() {
   btn.disabled = true;
   btn.textContent = 'Fetching...';
 
+  const namespace = document.getElementById('namespaceFilter').value;
   let url = '/api/logs?';
   if (timeFrom) url += 'time_from=' + encodeURIComponent(timeFrom) + '&';
   if (timeTo) url += 'time_to=' + encodeURIComponent(timeTo) + '&';
+  if (namespace) url += 'namespace=' + encodeURIComponent(namespace) + '&';
+  fetchedNamespace = namespace;
 
   showTruncation(false);
   document.getElementById('tableArea').innerHTML = '<div class="loading"><span class="spinner"></span>Fetching audit logs...</div>';
@@ -475,13 +529,55 @@ function showTruncation(truncated, limit) {
     return;
   }
   const n = Number(limit).toLocaleString('en-US');
-  banner.textContent = 'This range has more than ' + n + ' records, so only the first ' + n +
-    ' were loaded to keep the browser responsive. Narrow the range, or use ⬇ CSV / ⬇ JSON to download all of them.';
+  banner.textContent = fetchedNamespace
+    ? 'This namespace has more than ' + n + ' records in this range, so only the first ' + n +
+      ' were loaded to keep the browser responsive. Narrow the range, or use ⬇ CSV / ⬇ JSON to download all of them.'
+    : 'This range has more than ' + n + ' records, so only the first ' + n + ' were loaded to keep the browser ' +
+      'responsive, and namespace counts cover only those. Pick a namespace and click Fetch Logs to load only that ' +
+      'namespace, narrow the range, or use ⬇ CSV / ⬇ JSON to download all of them.';
   banner.style.display = 'block';
+}
+
+function namespaceLabel(ns) {
+  return ns === '-' ? '(no namespace)' : ns;
+}
+
+// updateNamespaceOptions lists namespaces by record count; after a fetch limited to
+// one namespace it keeps the list from the last fetch over all namespaces.
+function updateNamespaceOptions() {
+  const select = document.getElementById('namespaceFilter');
+  const selected = select.value;
+  if (!fetchedNamespace) {
+    namespaceCounts = new Map();
+    allRecords.forEach(r => {
+      const ns = r.namespace || '-';
+      namespaceCounts.set(ns, (namespaceCounts.get(ns) || 0) + 1);
+    });
+  }
+  const entries = [...(namespaceCounts || new Map()).entries()]
+    .sort((a, b) => (a[0] === '-') - (b[0] === '-') || b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (selected && !entries.some(e => e[0] === selected)) entries.push([selected, allRecords.length]);
+  select.innerHTML = '<option value="">All namespaces</option>';
+  entries.forEach(([ns, count]) => {
+    const opt = document.createElement('option');
+    opt.value = ns;
+    opt.textContent = namespaceLabel(ns) + ' (' + count.toLocaleString('en-US') + ')';
+    select.appendChild(opt);
+  });
+  select.value = selected;
 }
 
 function renderTable() {
   if (allRecords.length === 0) {
+    if (fetchedNamespace) {
+      updateNamespaceOptions();
+      document.getElementById('toolbar').style.display = 'flex';
+      document.getElementById('stats').textContent = '';
+      document.getElementById('tableArea').innerHTML = '<div class="empty">No records in namespace <strong>' +
+        esc(namespaceLabel(fetchedNamespace)) + '</strong> for the selected time range. Pick another namespace, ' +
+        'or All namespaces, and click Fetch Logs.</div>';
+      return;
+    }
     document.getElementById('tableArea').innerHTML = '<div class="empty">No records found for the selected time range.</div>';
     document.getElementById('toolbar').style.display = 'none';
     return;
@@ -501,10 +597,11 @@ function renderTable() {
     catFilter.appendChild(opt);
   });
 
+  updateNamespaceOptions();
   document.getElementById('toolbar').style.display = 'flex';
 
   let html = '<table id="logTable"><thead><tr>';
-  const cols = ['Time', 'Category', 'User', 'Tenant', 'Message UUID', 'Message'];
+  const cols = ['Time', 'Category', 'Namespace', 'User', 'Tenant', 'Message UUID', 'Message'];
   cols.forEach((c, i) => {
     html += '<th onclick="sortTableBy(' + i + ')">' + c + ' <span class="sort-icon">⇅</span></th>';
   });
@@ -517,9 +614,10 @@ function sortValue(r, col) {
   switch (col) {
     case 0: return r.time || '';
     case 1: return r.category || '';
-    case 2: return extractUsername(r.user || '');
-    case 3: return r.tenant || '';
-    case 4: return r.message_uuid || '';
+    case 2: return r.namespace || '';
+    case 3: return extractUsername(r.user || '');
+    case 4: return r.tenant || '';
+    case 5: return r.message_uuid || '';
     default: return '';
   }
 }
@@ -530,10 +628,12 @@ function applyView() {
   if (!body) return;
   const search = document.getElementById('search').value.toLowerCase();
   const category = document.getElementById('categoryFilter').value;
+  const namespace = document.getElementById('namespaceFilter').value;
 
   const view = [];
   for (let i = 0; i < allRecords.length; i++) {
     if (category && allRecords[i].category !== category) continue;
+    if (namespace && (allRecords[i].namespace || '-') !== namespace) continue;
     if (search && !searchIndex[i].includes(search)) continue;
     view.push(i);
   }
@@ -551,6 +651,7 @@ function applyView() {
     html += '<tr data-idx="' + idx + '">';
     html += '<td style="white-space:nowrap">' + esc(r.time) + '</td>';
     html += '<td><span class="badge ' + categoryClass(r.category) + '">' + esc(r.category) + '</span></td>';
+    html += r.namespace ? '<td>' + esc(r.namespace) + '</td>' : '<td style="color:#a0aec0">—</td>';
     html += '<td class="user-cell" title="' + escAttr(r.user) + '">' + esc(extractUsername(r.user)) + '</td>';
     html += '<td>' + esc(r.tenant) + '</td>';
     html += '<td style="font-family:monospace;font-size:11px">' + esc(r.message_uuid) + '</td>';
@@ -613,9 +714,11 @@ function exportData(format) {
   const timeFrom = normalizeUTC(document.getElementById('timeFrom').value);
   const timeTo = normalizeUTC(document.getElementById('timeTo').value);
   if (!confirmLargeRange(timeFrom, timeTo)) return;
+  const namespace = document.getElementById('namespaceFilter').value;
   let url = '/api/logs/export?format=' + format;
   if (timeFrom) url += '&time_from=' + encodeURIComponent(timeFrom);
   if (timeTo) url += '&time_to=' + encodeURIComponent(timeTo);
+  if (namespace) url += '&namespace=' + encodeURIComponent(namespace);
   window.location.href = url;
 }
 
